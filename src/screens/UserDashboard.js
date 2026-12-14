@@ -6,7 +6,9 @@ import { supabase } from '../config/supabase';
 import { formatDate, formatTime, isToday } from '../utils/helpers';
 import { registerForPushNotificationsAsync, scheduleClockOutReminder, cancelAllNotifications } from '../utils/notifications';
 import { getCurrentLocation, getLocationErrorMessage } from '../utils/location';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { loadDashboardEntries, submitOnlinePunch } from '../utils/attendanceRequest';
+import { buildSnapshot, createAttendanceQueue } from '../utils/attendanceQueue';
 import CustomAlert from '../components/CustomAlert';
 
 // Mutex a nivel de módulo: sobrevive a re-renderizados o re-montajes accidentales del componente
@@ -19,6 +21,7 @@ const UserDashboard = () => {
     const [loading, setLoading] = useState(false);
     const [initialLoading, setInitialLoading] = useState(true);
     const [entriesError, setEntriesError] = useState(false);
+    const [pendingPunches, setPendingPunches] = useState([]);
     const isClocking = useRef(false); // Bloqueo síncrono para evitar doble clic ultra rápido
     const todayTurnsRef = useRef([]); // Ref sincronizada para evitar lecturas obsoletas (stale closures)
     const loadGeneration = useRef(0);
@@ -49,12 +52,14 @@ const UserDashboard = () => {
     useEffect(() => {
         setupNotifications();
         loadTodayEntries();
+        drainPending();
 
         // Escuchar cambios de estado de la app (Primer plano / Segundo plano)
         const subscription = AppState.addEventListener('change', nextAppState => {
             if (nextAppState === 'active' && !isGlobalClockingInProgress && !isClocking.current) {
                 // Silenciosamente refrescamos los datos al volver a la app
                 loadTodayEntries();
+                drainPending();
             }
         });
 
@@ -83,6 +88,44 @@ const UserDashboard = () => {
 
     const setupNotifications = async () => {
         await registerForPushNotificationsAsync();
+    };
+
+    // Cola offline: se crea una vez por montaje sobre el mismo almacenamiento
+    // que usa la sesión de Supabase.
+    const queueRef = useRef(null);
+    const pendingRef = useRef([]);
+    const getQueue = () => {
+        if (!queueRef.current) {
+            queueRef.current = createAttendanceQueue({ storage: AsyncStorage, supabase });
+        }
+        return queueRef.current;
+    };
+
+    const syncPendingView = async userId => {
+        if (!userId) {
+            pendingRef.current = [];
+            setPendingPunches([]);
+            return;
+        }
+        try {
+            const state = await getQueue().read(userId);
+            pendingRef.current = state.pending;
+            setPendingPunches(state.pending);
+        } catch (error) {
+            console.error('No se pudo leer la cola de fichajes:', error);
+        }
+    };
+
+    const drainPending = async () => {
+        const userId = authUser?.id;
+        if (!userId || isGlobalClockingInProgress || isClocking.current) return;
+        try {
+            const result = await getQueue().drain(userId);
+            await syncPendingView(userId);
+            if (result.sent > 0) await loadTodayEntries(false);
+        } catch (error) {
+            console.error('No se pudo sincronizar la cola de fichajes:', error);
+        }
     };
 
     const loadTodayEntries = async (updateReminders = true) => {
@@ -119,6 +162,20 @@ const UserDashboard = () => {
             setEntriesError(false);
             setTodayTurns(turns);
             setLastEntry(lastFoundEntry);
+
+            // Un snapshot legible habilita la cola local en este dispositivo.
+            // Si no se puede leer, el fichaje offline queda deshabilitado.
+            const signedInId = authUser?.id;
+            if (signedInId) {
+                try {
+                    const snapshot = buildSnapshot([...(prevData || []), ...(todayData || [])]);
+                    if (snapshot && await getQueue().refresh(signedInId, snapshot)) {
+                        await syncPendingView(signedInId);
+                    }
+                } catch (error) {
+                    console.error('No se pudo guardar el snapshot de fichajes:', error);
+                }
+            }
 
             // Verificación de fichaje olvidado del día anterior (solo si no se está fichando ya)
             if (
@@ -174,10 +231,18 @@ const UserDashboard = () => {
 
         // Validaciones iniciales usando la Ref actualizada
         const currentTurns = todayTurnsRef.current;
-        const currentlyIn = currentTurns.length > 0 && !currentTurns[currentTurns.length - 1].salida;
+        const serverIn = currentTurns.length > 0 && !currentTurns[currentTurns.length - 1].salida;
+        const pending = pendingRef.current;
+        const pendingHead = pending[0] || null;
+        const pendingLast = pending.length > 0 ? pending[pending.length - 1].event : null;
+        const currentlyIn = pendingLast ? pendingLast.entry_type === 'entrada' : serverIn;
 
         try {
             // Validaciones iniciales (dentro del try para asegurar que el finally libere el bloqueo)
+            if (pendingHead && pendingHead.conflict) {
+                showAlert('⚠️ Fichaje pendiente en conflicto', 'Tienes un fichaje sin resolver que impide registrar otro. Consulta con tu responsable antes de continuar.', 'warning');
+                return;
+            }
             if (type === 'entrada' && currentlyIn) {
                 showAlert('💡 Aviso', 'Ya estás dentro de un turno. Debes fichar salida primero.', 'info');
                 return;
@@ -215,12 +280,47 @@ const UserDashboard = () => {
             }
             // --- FIN GEOLOCALIZACIÓN ---
 
-            let result;
-            try {
-                result = await submitOnlinePunch({ supabase, type, customTimestamp, locationData });
-            } catch (error) {
-                showAlert('❌ Ups...', 'No se pudo verificar la sesión o los fichajes. No se envió el fichaje; inténtalo de nuevo.', 'error');
-                return;
+            let result = null;
+            if (customTimestamp) {
+                try {
+                    result = await submitOnlinePunch({ supabase, type, customTimestamp, locationData });
+                } catch (error) {
+                    showAlert('❌ Ups...', 'No se pudo verificar la sesión o los fichajes. No se envió el fichaje; inténtalo de nuevo.', 'error');
+                    return;
+                }
+            } else {
+                // El fichaje se guarda en el teléfono antes de tocar la red.
+                const captured = await getQueue().capture(authUser?.id, {
+                    type,
+                    location: locationData,
+                    gpsTimeout: locationData.latitude === null,
+                });
+                await syncPendingView(authUser?.id);
+
+                if (captured.status === 'pending') {
+                    showAlert('📥 Fichaje guardado', 'Se ha guardado en tu teléfono y se enviará automáticamente cuando recuperes conexión. No hace falta repetirlo.', 'info');
+                    await loadTodayEntries(false);
+                    return;
+                }
+                if (captured.status === 'conflict') {
+                    showAlert('⚠️ Fichaje con conflicto', 'Se ha guardado en tu teléfono, pero el servidor lo ha rechazado por tu turno actual. No se resolverá solo: consulta con tu responsable.', 'warning');
+                    await loadTodayEntries(false);
+                    return;
+                }
+                if (captured.status === 'blocked' || captured.status === 'invalid') {
+                    showAlert('💡 Aviso', 'Ya hay un fichaje pendiente que impide registrar este. Revisa tus fichajes sin confirmar antes de continuar.', 'info');
+                    return;
+                }
+                if (captured.status === 'rejected') {
+                    showAlert('📥 Fichaje guardado sin enviar', 'Se ha guardado en tu teléfono, pero el servidor no lo ha aceptado. Se reintentará automáticamente; si el aviso sigue apareciendo, avisa a tu responsable.', 'warning');
+                    await loadTodayEntries(false);
+                    return;
+                }
+                if (captured.status !== 'confirmed') {
+                    showAlert('⚠️ Sin verificación', 'No se pudo comprobar tu estado de fichajes en este dispositivo. Conéctate a internet y reintenta antes de fichar.', 'warning');
+                    return;
+                }
+                result = { status: 'confirmed' };
             }
             if (result.status === 'already-in' || result.status === 'already-out' || result.status === 'corrective-closed') {
                 if (result.status === 'already-in') {
@@ -266,6 +366,15 @@ const UserDashboard = () => {
 
     // El diálogo correctivo puede confirmarse después de que termine una recarga.
     handleFichajeRef.current = handleFichaje;
+
+    // El último fichaje pendiente manda sobre lo que el servidor ya conoce.
+    const pendingHead = pendingPunches[0] || null;
+    const pendingLastPunch = pendingPunches.length > 0 ? pendingPunches[pendingPunches.length - 1].event : null;
+    const pendingBlocked = Boolean(pendingHead && pendingHead.conflict);
+    const effectiveIn = pendingLastPunch
+        ? pendingLastPunch.entry_type === 'entrada'
+        : todayTurns.length > 0 && !todayTurns[todayTurns.length - 1].salida;
+    const actionsLocked = pendingBlocked || loading || initialLoading || entriesError;
 
     return (
         <BackgroundBlur>
@@ -326,6 +435,27 @@ const UserDashboard = () => {
                         )}
                     </View>
 
+                    {pendingPunches.length > 0 && (
+                        <View style={{
+                            marginHorizontal: 20,
+                            marginBottom: 12,
+                            padding: 12,
+                            borderRadius: 12,
+                            backgroundColor: 'rgba(245, 158, 11, 0.12)',
+                            borderWidth: 1,
+                            borderColor: 'rgba(245, 158, 11, 0.45)'
+                        }}>
+                            <Text style={{ color: '#f59e0b', fontWeight: '700', fontSize: 13, marginBottom: 6 }}>
+                                {pendingPunches.length === 1 ? '1 fichaje sin confirmar' : `${pendingPunches.length} fichajes sin confirmar`}
+                            </Text>
+                            {pendingPunches.map(item => (
+                                <Text key={item.event.request_id} style={{ color: '#e5e7eb', fontSize: 12, marginTop: 2 }}>
+                                    {`${item.event.entry_type === 'entrada' ? 'Entrada' : 'Salida'} ${formatTime(new Date(item.event.timestamp))}${item.conflict ? ' · requiere revisión' : ' · pendiente de envío'}`}
+                                </Text>
+                            ))}
+                        </View>
+                    )}
+
                     <View style={styles.actionsContainer}>
                         {entriesError && (
                             <TouchableOpacity
@@ -338,11 +468,11 @@ const UserDashboard = () => {
                         )}
                         <TouchableOpacity
                             onPress={() => handleFichaje('entrada')}
-                            disabled={(todayTurns.length > 0 && !todayTurns[todayTurns.length - 1].salida) || loading || initialLoading || entriesError}
+                            disabled={actionsLocked || effectiveIn}
                             style={[
                                 styles.actionButton,
                                 styles.btnSuccess,
-                                ((todayTurns.length > 0 && !todayTurns[todayTurns.length - 1].salida) || loading || initialLoading || entriesError) && styles.btnDisabled
+                                (actionsLocked || effectiveIn) && styles.btnDisabled
                             ]}
                         >
                             <Text style={styles.actionButtonTitle}>FICHAR ENTRADA</Text>
@@ -351,11 +481,11 @@ const UserDashboard = () => {
 
                         <TouchableOpacity
                             onPress={() => handleFichaje('salida')}
-                            disabled={todayTurns.length === 0 || !!todayTurns[todayTurns.length - 1].salida || loading || initialLoading || entriesError}
+                            disabled={actionsLocked || !effectiveIn}
                             style={[
                                 styles.actionButton,
                                 styles.btnError,
-                                (todayTurns.length === 0 || !!todayTurns[todayTurns.length - 1].salida || loading || initialLoading || entriesError) && styles.btnDisabled
+                                (actionsLocked || !effectiveIn) && styles.btnDisabled
                             ]}
                         >
                             <Text style={styles.actionButtonTitle}>FICHAR SALIDA</Text>
