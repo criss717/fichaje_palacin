@@ -6,6 +6,7 @@ import { supabase } from '../config/supabase';
 import { formatDate, formatTime, isToday } from '../utils/helpers';
 import { registerForPushNotificationsAsync, scheduleClockOutReminder, cancelAllNotifications } from '../utils/notifications';
 import { getCurrentLocation, getLocationErrorMessage } from '../utils/location';
+import { loadDashboardEntries, submitOnlinePunch } from '../utils/attendanceRequest';
 import CustomAlert from '../components/CustomAlert';
 
 // Mutex a nivel de módulo: sobrevive a re-renderizados o re-montajes accidentales del componente
@@ -17,8 +18,11 @@ const UserDashboard = () => {
     const [lastEntry, setLastEntry] = useState(null);
     const [loading, setLoading] = useState(false);
     const [initialLoading, setInitialLoading] = useState(true);
+    const [entriesError, setEntriesError] = useState(false);
     const isClocking = useRef(false); // Bloqueo síncrono para evitar doble clic ultra rápido
     const todayTurnsRef = useRef([]); // Ref sincronizada para evitar lecturas obsoletas (stale closures)
+    const loadGeneration = useRef(0);
+    const handleFichajeRef = useRef(null);
 
     // Estado para Alerta Personalizada
     const [alertConfig, setAlertConfig] = useState({
@@ -71,6 +75,7 @@ const UserDashboard = () => {
             .subscribe();
 
         return () => {
+            loadGeneration.current += 1;
             subscription.remove();
             supabase.removeChannel(channel);
         };
@@ -80,24 +85,10 @@ const UserDashboard = () => {
         await registerForPushNotificationsAsync();
     };
 
-    const loadTodayEntries = async () => {
+    const loadTodayEntries = async (updateReminders = true) => {
+        const generation = ++loadGeneration.current;
         try {
-            const { data: { user } } = await supabase.auth.getUser();
-            if (!user) return;
-
-            const startOfToday = new Date();
-            startOfToday.setHours(0, 0, 0, 0);
-            const startOfTodayISO = startOfToday.toISOString();
-
-            // 1. Obtenemos únicamente los fichajes de HOY (evita el límite de 1.000 filas de Supabase tras meses de uso)
-            const { data: todayData, error: todayError } = await supabase
-                .from('time_entries')
-                .select('*')
-                .eq('user_id', user.id)
-                .gte('timestamp', startOfTodayISO)
-                .order('timestamp', { ascending: true }); // Ascendente para agrupar por turnos
-
-            if (todayError) throw todayError;
+            const { today: todayData, previous: prevData } = await loadDashboardEntries(supabase);
 
             // Procesar turnos del día
             const turns = [];
@@ -120,22 +111,12 @@ const UserDashboard = () => {
 
             if (currentTurn) turns.push(currentTurn);
 
-            // 2. Si aún no hay fichajes hoy, consultamos solo el último fichaje previo para detectar salidas olvidadas
-            if (!lastFoundEntry) {
-                const { data: prevData, error: prevError } = await supabase
-                    .from('time_entries')
-                    .select('*')
-                    .eq('user_id', user.id)
-                    .lt('timestamp', startOfTodayISO)
-                    .order('timestamp', { ascending: false })
-                    .limit(1);
+            // Si no hay fichajes hoy, conservamos el último previo para detectar salidas olvidadas.
+            if (!lastFoundEntry && prevData.length > 0) lastFoundEntry = prevData[0];
 
-                if (!prevError && prevData && prevData.length > 0) {
-                    lastFoundEntry = prevData[0];
-                }
-            }
-
+            if (generation !== loadGeneration.current) return false;
             todayTurnsRef.current = turns;
+            setEntriesError(false);
             setTodayTurns(turns);
             setLastEntry(lastFoundEntry);
 
@@ -155,23 +136,27 @@ const UserDashboard = () => {
                     '📍 Fichaje Olvidado',
                     `No fichaste la salida el día ${formatDate(lastEntryDate)}.\n\nSe cerrará esa sesión automáticamente para que puedas iniciar hoy.`,
                     'warning',
-                    () => handleFichaje('salida', correctiveExitDate),
+                    () => handleFichajeRef.current?.('salida', correctiveExitDate),
                     'Entiendo',
                     { showCancelButton: false, cancelable: false }
                 );
             }
 
-            // Notificaciones de recordatorio si hay un turno abierto hoy
-            if (currentTurn && !currentTurn.salida) {
-                scheduleClockOutReminder();
-            } else {
-                cancelAllNotifications();
+            // Tras un resultado incierto o rechazado, actualizar sin añadir efectos nativos.
+            if (updateReminders) {
+                if (currentTurn && !currentTurn.salida) {
+                    scheduleClockOutReminder();
+                } else {
+                    cancelAllNotifications();
+                }
             }
-
+            return true;
         } catch (error) {
             console.error('Error cargando fichajes:', error);
+            if (generation === loadGeneration.current) setEntriesError(true);
+            return false;
         } finally {
-            setInitialLoading(false);
+            if (generation === loadGeneration.current) setInitialLoading(false);
         }
     };
 
@@ -179,11 +164,12 @@ const UserDashboard = () => {
         // --- 1. GUARDIA ANTI-DOBLE CLIC SÍNCRONA (COMPONENTE + MÓDULO) ---
         // Usamos tanto un lock de módulo como un Ref para bloquear pulsaciones en el mismo milisegundo
         // incluso si el componente sufriera un re-montaje mientras espera la señal GPS.
-        if (isGlobalClockingInProgress || isClocking.current || loading || initialLoading) return;
+        if (isGlobalClockingInProgress || isClocking.current || loading || initialLoading || entriesError) return;
 
         // Marcamos el bloqueo inmediatamente
         isGlobalClockingInProgress = true;
         isClocking.current = true;
+        loadGeneration.current += 1;
         setLoading(true);
 
         // Validaciones iniciales usando la Ref actualizada
@@ -207,7 +193,7 @@ const UserDashboard = () => {
             let locationData = {};
             if (!customTimestamp) {
                 try {
-                    const loc = await getCurrentLocation();
+                    const loc = await getCurrentLocation({ allowTimeoutWithoutPosition: true });
                     locationData = {
                         latitude: loc.latitude,
                         longitude: loc.longitude,
@@ -215,8 +201,7 @@ const UserDashboard = () => {
                         device_type: loc.device_type,
                     };
                 } catch (locError) {
-                    // Bloqueamos el fichaje en CUALQUIER fallo de ubicación:
-                    // GPS_DISABLED, PERMISSION_DENIED, LOCATION_UNAVAILABLE
+                    // Solo el plazo de posición vencido permite continuar sin coordenadas.
                     showAlert(
                         '📍 Ubicación Requerida',
                         getLocationErrorMessage(locError.message),
@@ -230,74 +215,45 @@ const UserDashboard = () => {
             }
             // --- FIN GEOLOCALIZACIÓN ---
 
-            const { data: { user } } = await supabase.auth.getUser();
-            if (!user) {
-                throw new Error('No se pudo verificar la sesión del usuario.');
-            }
-
-            // --- 3. VALIDACIÓN REAL CONTRA BASE DE DATOS JUSTO ANTES DE INSERTAR ---
-            // Consultamos directamente el último registro en Supabase tras la espera del GPS
-            // para evitar cualquier condición de carrera, Stale Closure o doble pestaña.
-            let latestQuery = supabase
-                .from('time_entries')
-                .select('id, entry_type, timestamp')
-                .eq('user_id', user.id)
-                .order('timestamp', { ascending: false })
-                .limit(1);
-
-            if (!customTimestamp) {
-                const startOfToday = new Date();
-                startOfToday.setHours(0, 0, 0, 0);
-                latestQuery = latestQuery.gte('timestamp', startOfToday.toISOString());
-            }
-
-            const { data: latestEntries, error: latestError } = await latestQuery;
-            if (latestError) throw latestError;
-
-            const latestDbEntry = latestEntries && latestEntries.length > 0 ? latestEntries[0] : null;
-
-            if (type === 'entrada' && latestDbEntry?.entry_type === 'entrada') {
-                console.warn('Bloqueo de seguridad BD: Ya existe una entrada activa registrada.');
-                await loadTodayEntries();
-                showAlert('💡 Aviso', 'Ya tienes una entrada activa registrada.', 'info');
+            let result;
+            try {
+                result = await submitOnlinePunch({ supabase, type, customTimestamp, locationData });
+            } catch (error) {
+                showAlert('❌ Ups...', 'No se pudo verificar la sesión o los fichajes. No se envió el fichaje; inténtalo de nuevo.', 'error');
                 return;
             }
-
-            if (type === 'salida') {
-                if (!customTimestamp && (!latestDbEntry || latestDbEntry.entry_type === 'salida')) {
-                    console.warn('Bloqueo de seguridad BD: Ya se registró la salida o no hay entrada activa.');
-                    await loadTodayEntries();
+            if (result.status === 'already-in' || result.status === 'already-out' || result.status === 'corrective-closed') {
+                if (result.status === 'already-in') {
+                    showAlert('💡 Aviso', 'Ya tienes una entrada activa registrada.', 'info');
+                } else if (result.status === 'already-out') {
                     showAlert('💡 Aviso', 'La salida de este turno ya ha sido registrada.', 'info');
-                    return;
                 }
-                if (customTimestamp && (!latestDbEntry || latestDbEntry.entry_type === 'salida')) {
-                    console.warn('Bloqueo de seguridad BD: El turno olvidado ya fue cerrado previamente.');
-                    await loadTodayEntries();
-                    return;
+                await loadTodayEntries();
+                return;
+            }
+            if (result.status === 'rejected') {
+                showAlert('⚠️ Fichaje rechazado', 'El servidor ha rechazado este intento: no se registró. Revisa tus turnos o consulta con tu responsable.', 'warning');
+                await loadTodayEntries(false);
+                return;
+            }
+            if (result.status === 'unknown') {
+                showAlert('⚠️ Fichaje sin confirmar', 'No se pudo confirmar este intento; podría registrarse más tarde. Comprueba tus turnos y consulta con tu responsable antes de volver a fichar.', 'warning');
+                await loadTodayEntries(false);
+                return;
+            }
+            if (result.status !== 'confirmed') throw new Error('Respuesta inesperada al fichar.');
+
+            const confirmation = locationData.latitude === null
+                ? `Tu ${type} se registró sin ubicación porque el GPS tardó demasiado.`
+                : `Tu ${type} ha sido registrada con éxito.`;
+            showAlert('✨ ¡Excelente!', confirmation, 'success');
+            if (type === 'salida') {
+                try {
+                    await cancelAllNotifications();
+                } catch (error) {
+                    console.error('No se pudo cancelar el recordatorio:', error);
                 }
             }
-
-            const entryData = { user_id: user.id, entry_type: type, ...locationData };
-
-            if (customTimestamp) {
-                entryData.timestamp = customTimestamp.toISOString();
-            }
-
-            const { error } = await supabase.from('time_entries').insert([entryData]);
-            if (error) {
-                // Si el trigger de PostgreSQL bloquea un duplicado en el mismo milisegundo, refrescamos sin mostrar error crítico
-                if (error.message?.includes('DUPLICATE_TIME_ENTRY') || error.code === 'P0001') {
-                    console.warn('Duplicado interceptado por el trigger de Supabase:', error.message);
-                    await loadTodayEntries();
-                    showAlert('✨ ¡Excelente!', `Tu ${type} ha sido registrada con éxito.`, 'success');
-                    return;
-                }
-                throw error;
-            }
-
-            if (type === 'salida') await cancelAllNotifications();
-
-            showAlert('✨ ¡Excelente!', `Tu ${type} ha sido registrada con éxito.`, 'success');
             await loadTodayEntries(); // Esperamos a que cargue antes de liberar el bloqueo
         } catch (error) {
             showAlert('❌ Ups...', `Hubo un inconveniente: ${error.message}`, 'error');
@@ -307,6 +263,9 @@ const UserDashboard = () => {
             isGlobalClockingInProgress = false; // Liberamos el bloqueo síncrono de módulo
         }
     };
+
+    // El diálogo correctivo puede confirmarse después de que termine una recarga.
+    handleFichajeRef.current = handleFichaje;
 
     return (
         <BackgroundBlur>
@@ -338,7 +297,11 @@ const UserDashboard = () => {
                     <View style={styles.statusCard}>
                         <Text style={styles.cardTitle}>Tus Turnos de Hoy</Text>
 
-                        {todayTurns.length === 0 ? (
+                        {entriesError ? (
+                            <Text style={[styles.statusLabel, { textAlign: 'center', marginTop: 10 }]}>
+                                No se pudieron actualizar tus fichajes. Reintenta la carga antes de fichar.
+                            </Text>
+                        ) : todayTurns.length === 0 ? (
                             <Text style={[styles.statusLabel, { textAlign: 'center', marginTop: 10 }]}>
                                 No hay registros para hoy
                             </Text>
@@ -364,13 +327,22 @@ const UserDashboard = () => {
                     </View>
 
                     <View style={styles.actionsContainer}>
+                        {entriesError && (
+                            <TouchableOpacity
+                                onPress={() => { setInitialLoading(true); loadTodayEntries(); }}
+                                disabled={loading || initialLoading}
+                                style={[styles.actionButton, styles.btnError]}
+                            >
+                                <Text style={styles.actionButtonTitle}>REINTENTAR CARGA</Text>
+                            </TouchableOpacity>
+                        )}
                         <TouchableOpacity
                             onPress={() => handleFichaje('entrada')}
-                            disabled={(todayTurns.length > 0 && !todayTurns[todayTurns.length - 1].salida) || loading || initialLoading}
+                            disabled={(todayTurns.length > 0 && !todayTurns[todayTurns.length - 1].salida) || loading || initialLoading || entriesError}
                             style={[
                                 styles.actionButton,
                                 styles.btnSuccess,
-                                ((todayTurns.length > 0 && !todayTurns[todayTurns.length - 1].salida) || loading || initialLoading) && styles.btnDisabled
+                                ((todayTurns.length > 0 && !todayTurns[todayTurns.length - 1].salida) || loading || initialLoading || entriesError) && styles.btnDisabled
                             ]}
                         >
                             <Text style={styles.actionButtonTitle}>FICHAR ENTRADA</Text>
@@ -379,11 +351,11 @@ const UserDashboard = () => {
 
                         <TouchableOpacity
                             onPress={() => handleFichaje('salida')}
-                            disabled={todayTurns.length === 0 || !!todayTurns[todayTurns.length - 1].salida || loading || initialLoading}
+                            disabled={todayTurns.length === 0 || !!todayTurns[todayTurns.length - 1].salida || loading || initialLoading || entriesError}
                             style={[
                                 styles.actionButton,
                                 styles.btnError,
-                                (todayTurns.length === 0 || !!todayTurns[todayTurns.length - 1].salida || loading || initialLoading) && styles.btnDisabled
+                                (todayTurns.length === 0 || !!todayTurns[todayTurns.length - 1].salida || loading || initialLoading || entriesError) && styles.btnDisabled
                             ]}
                         >
                             <Text style={styles.actionButtonTitle}>FICHAR SALIDA</Text>

@@ -1,0 +1,2 @@
+# Keep tracked text consistent across Windows and WSL; preserve binary files.
+* text=auto eol=lf
