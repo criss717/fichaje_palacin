@@ -156,3 +156,17 @@ test('captured punches get a stable generated identifier', async () => {
   assert.match(pending.request_id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
   assert.equal(calls[0].params.p_request_id, pending.request_id);
 });
+
+test('a network failure while sending still leaves the punch saved', async () => {
+  const { queue, supabase } = await setup();
+  supabase.auth = {
+    async getUser() { throw new Error('NetworkError when attempting to fetch resource.'); },
+  };
+
+  const result = await queue.capture(USER, { type: 'entrada', location, timestamp: T1, requestId: ID1 });
+
+  assert.equal(result.status, 'pending');
+  const state = await queue.read(USER);
+  assert.equal(state.pending.length, 1);
+  assert.equal(state.pending[0].event.request_id, ID1);
+});
