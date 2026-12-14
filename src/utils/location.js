@@ -1,20 +1,46 @@
 import * as Location from 'expo-location';
 import { Platform } from 'react-native';
 
+const POSITION_TIMEOUT_MS = 15000;
+const PERMISSION_RECHECK_TIMEOUT_MS = 2000;
+
+const requireEnabledLocationServices = enabled => {
+    if (enabled === false) throw new Error('GPS_DISABLED');
+    if (enabled !== true) throw new Error('LOCATION_UNAVAILABLE');
+};
+
+const getTimeoutFallback = async device_type => {
+    let timerId;
+    try {
+        const timeout = new Promise((_, reject) => {
+            timerId = setTimeout(() => reject(new Error('LOCATION_UNAVAILABLE')), PERMISSION_RECHECK_TIMEOUT_MS);
+        });
+        // Sin volver a mostrar el diálogo: el usuario pudo cambiar los ajustes durante la espera.
+        const [servicesEnabled, permission] = await Promise.race([
+            Promise.all([Location.hasServicesEnabledAsync(), Location.getForegroundPermissionsAsync()]),
+            timeout,
+        ]);
+        requireEnabledLocationServices(servicesEnabled);
+        if (permission.status !== 'granted') throw new Error('PERMISSION_DENIED');
+        return { latitude: null, longitude: null, accuracy: null, device_type };
+    } finally {
+        clearTimeout(timerId);
+    }
+};
+
 /**
  * Solicita permiso de ubicación y obtiene las coordenadas actuales.
- * Bloquea si el usuario deniega el permiso O si el GPS del sistema está desactivado.
+ * Bloquea si el usuario deniega el permiso o si el GPS del sistema está desactivado.
+ * El fichaje puede permitir coordenadas nulas solo al vencer la espera de la posición.
  *
  * @throws {Error} Con mensaje 'PERMISSION_DENIED' si no hay permiso de app.
  * @throws {Error} Con mensaje 'GPS_DISABLED' si el GPS del sistema está apagado.
- * @throws {Error} Con mensaje 'LOCATION_UNAVAILABLE' para cualquier otro fallo.
+ * @throws {Error} Con mensaje 'LOCATION_TIMEOUT' si no se obtiene una posición a tiempo.
+ * @throws {Error} Con mensaje 'LOCATION_UNAVAILABLE' para cualquier otro fallo de posición.
  */
-export const getCurrentLocation = async () => {
+export const getCurrentLocation = async ({ allowTimeoutWithoutPosition = false } = {}) => {
     // 1. Comprobar si los servicios de ubicación del sistema están activados
-    const servicesEnabled = await Location.hasServicesEnabledAsync();
-    if (!servicesEnabled) {
-        throw new Error('GPS_DISABLED');
-    }
+    requireEnabledLocationServices(await Location.hasServicesEnabledAsync());
 
     // 2. Solicitar permiso de la app
     const { status } = await Location.requestForegroundPermissionsAsync();
@@ -22,25 +48,42 @@ export const getCurrentLocation = async () => {
         throw new Error('PERMISSION_DENIED');
     }
 
-    // 3. Obtener posición actual con timeout de 15 segundos
+    // 3. Limitar la espera JS; Expo no expone cancelación para esta petición nativa.
+    const device_type = Platform.OS === 'web' ? 'web' : 'mobile';
+    const deadline = new Error('LOCATION_TIMEOUT');
+    let timeoutId;
     try {
-        const position = await Location.getCurrentPositionAsync({
-            accuracy: Location.Accuracy.Balanced,
-            timeInterval: 15000,
-            mayShowUserSettingsDialog: false,
+        const timeout = new Promise((_, reject) => {
+            timeoutId = setTimeout(() => reject(deadline), POSITION_TIMEOUT_MS);
         });
+        const position = await Promise.race([
+            Location.getCurrentPositionAsync({
+                accuracy: Location.Accuracy.Balanced,
+                mayShowUserSettingsDialog: false,
+            }),
+            timeout,
+        ]);
 
-        const device_type = Platform.OS === 'web' ? 'web' : 'mobile';
+        const { latitude, longitude, accuracy } = position.coords;
+        if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+            throw new Error('LOCATION_UNAVAILABLE');
+        }
 
         return {
-            latitude: position.coords.latitude,
-            longitude: position.coords.longitude,
-            accuracy: position.coords.accuracy,
+            latitude,
+            longitude,
+            accuracy,
             device_type,
         };
     } catch (err) {
-        // Si falla la obtención (timeout, señal, etc.) lo marcamos como no disponible
+        // Un error del proveedor nunca equivale al vencimiento del plazo local.
+        if (err === deadline) {
+            if (allowTimeoutWithoutPosition) return getTimeoutFallback(device_type);
+            throw err;
+        }
         throw new Error('LOCATION_UNAVAILABLE');
+    } finally {
+        clearTimeout(timeoutId);
     }
 };
 
@@ -66,6 +109,10 @@ export const getLocationErrorMessage = (errorCode) => {
             return 'La app no tiene permiso para acceder a tu ubicación.\n\nVe a: Ajustes > Aplicaciones > [esta app] > Permisos > Ubicación y actívala.';
         }
         return 'Permiso de ubicación denegado. Haz clic en el candado (🔒) de la barra de direcciones y activa "Ubicación".';
+    }
+
+    if (errorCode === 'LOCATION_TIMEOUT') {
+        return 'La ubicación tardó demasiado. Comprueba que tienes señal e inténtalo de nuevo.';
     }
 
     // LOCATION_UNAVAILABLE u otros
