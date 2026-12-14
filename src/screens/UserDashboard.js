@@ -298,7 +298,7 @@ const UserDashboard = () => {
                 await syncPendingView(authUser?.id);
 
                 if (captured.status === 'pending') {
-                    showAlert('📥 Fichaje guardado', 'Se ha guardado en tu teléfono y se enviará automáticamente cuando recuperes conexión. No hace falta repetirlo.', 'info');
+                    showAlert('📥 Fichaje guardado', 'Se ha guardado en tu teléfono. Esperá a tener conexión: se enviará solo. No hace falta repetirlo.', 'info');
                     await loadTodayEntries(false);
                     return;
                 }
@@ -308,11 +308,11 @@ const UserDashboard = () => {
                     return;
                 }
                 if (captured.status === 'blocked' || captured.status === 'invalid') {
-                    showAlert('💡 Aviso', 'Ya hay un fichaje pendiente que impide registrar este. Revisa tus fichajes sin confirmar antes de continuar.', 'info');
+                    showAlert('💡 Aviso', 'Ya hay un fichaje pendiente que impide registrar este. Esperá a que se envíe, o revisá tus fichajes sin confirmar, antes de continuar.', 'info');
                     return;
                 }
                 if (captured.status === 'rejected') {
-                    showAlert('📥 Fichaje guardado sin enviar', 'Se ha guardado en tu teléfono, pero el servidor no lo ha aceptado. Se reintentará automáticamente; si el aviso sigue apareciendo, avisa a tu responsable.', 'warning');
+                    showAlert('📥 Fichaje guardado sin enviar', 'Se ha guardado en tu teléfono, pero el servidor todavía no lo aceptó. Esperá a tener conexión: se reintentará solo. Si el aviso sigue apareciendo, avisá a tu responsable.', 'warning');
                     await loadTodayEntries(false);
                     return;
                 }
@@ -436,23 +436,26 @@ const UserDashboard = () => {
                     </View>
 
                     {pendingPunches.length > 0 && (
-                        <View style={{
-                            marginHorizontal: 20,
-                            marginBottom: 12,
-                            padding: 12,
-                            borderRadius: 12,
-                            backgroundColor: 'rgba(245, 158, 11, 0.12)',
-                            borderWidth: 1,
-                            borderColor: 'rgba(245, 158, 11, 0.45)'
-                        }}>
-                            <Text style={{ color: '#f59e0b', fontWeight: '700', fontSize: 13, marginBottom: 6 }}>
-                                {pendingPunches.length === 1 ? '1 fichaje sin confirmar' : `${pendingPunches.length} fichajes sin confirmar`}
-                            </Text>
-                            {pendingPunches.map(item => (
-                                <Text key={item.event.request_id} style={{ color: '#e5e7eb', fontSize: 12, marginTop: 2 }}>
-                                    {`${item.event.entry_type === 'entrada' ? 'Entrada' : 'Salida'} ${formatTime(new Date(item.event.timestamp))}${item.conflict ? ' · requiere revisión' : ' · pendiente de envío'}`}
+                        <View style={{ alignItems: 'center' }}>
+                            <View style={{
+                                width: '100%',
+                                maxWidth: 450,
+                                marginBottom: 12,
+                                padding: 12,
+                                borderRadius: 12,
+                                backgroundColor: 'rgba(245, 158, 11, 0.12)',
+                                borderWidth: 1,
+                                borderColor: 'rgba(245, 158, 11, 0.45)'
+                            }}>
+                                <Text style={{ color: '#f59e0b', fontWeight: '700', fontSize: 13, marginBottom: 6 }}>
+                                    {pendingPunches.length === 1 ? '1 fichaje sin confirmar' : `${pendingPunches.length} fichajes sin confirmar`}
                                 </Text>
-                            ))}
+                                {pendingPunches.map(item => (
+                                    <Text key={item.event.request_id} style={{ color: '#e5e7eb', fontSize: 12, marginTop: 2 }}>
+                                        {`${item.event.entry_type === 'entrada' ? 'Entrada' : 'Salida'} ${formatTime(new Date(item.event.timestamp))}${item.conflict ? ' · requiere revisión' : ' · esperando conexión'}`}
+                                    </Text>
+                                ))}
+                            </View>
                         </View>
                     )}
 

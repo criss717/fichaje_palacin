@@ -165,7 +165,13 @@ export const createAttendanceQueue = ({ storage, supabase, project = ATTENDANCE_
             return { status: 'invalid', requestId: event.request_id, reason: message };
         }
 
-        const drained = await drain(userId);
+        let drained;
+        try {
+            drained = await drain(userId);
+        } catch (error) {
+            // Un fichaje ya guardado nunca se pierde por un fallo al enviarlo.
+            return { status: 'pending', requestId: event.request_id, reason: error?.message };
+        }
         if (drained.outcome === 'confirmed') {
             return { status: 'confirmed', requestId: event.request_id };
         }
