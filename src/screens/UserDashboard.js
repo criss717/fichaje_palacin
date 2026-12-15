@@ -9,10 +9,8 @@ import { getCurrentLocation, getLocationErrorMessage } from '../utils/location';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { loadDashboardEntries, submitOnlinePunch } from '../utils/attendanceRequest';
 import { buildSnapshot, createAttendanceQueue } from '../utils/attendanceQueue';
+import { createAttendanceRetry, isAttendanceWorkBusy, tryAcquireAttendanceWork } from '../utils/attendanceRetry';
 import CustomAlert from '../components/CustomAlert';
-
-// Mutex a nivel de módulo: sobrevive a re-renderizados o re-montajes accidentales del componente
-let isGlobalClockingInProgress = false;
 
 const UserDashboard = () => {
     const { user: authUser, profile, signOut } = useAuth();
@@ -22,10 +20,26 @@ const UserDashboard = () => {
     const [initialLoading, setInitialLoading] = useState(true);
     const [entriesError, setEntriesError] = useState(false);
     const [pendingPunches, setPendingPunches] = useState([]);
+    const [syncing, setSyncing] = useState(false);
+    const [viewUserId, setViewUserId] = useState(authUser?.id);
     const isClocking = useRef(false); // Bloqueo síncrono para evitar doble clic ultra rápido
     const todayTurnsRef = useRef([]); // Ref sincronizada para evitar lecturas obsoletas (stale closures)
     const loadGeneration = useRef(0);
     const handleFichajeRef = useRef(null);
+    const retryRef = useRef(null);
+    const captureAttemptRef = useRef(null);
+    const deferredRealtimeRef = useRef(null);
+    const verifiedViewRef = useRef(false);
+    const expectedConfirmationRef = useRef(null);
+    const sessionRef = useRef({ id: authUser?.id, epoch: 0, mounted: false });
+    if (sessionRef.current.id !== authUser?.id) {
+        sessionRef.current.id = authUser?.id;
+        sessionRef.current.epoch += 1;
+        loadGeneration.current += 1;
+    }
+    const sessionEpoch = sessionRef.current.epoch;
+    const isCurrentSession = () => sessionRef.current.mounted &&
+        sessionRef.current.id === authUser?.id && sessionRef.current.epoch === sessionEpoch;
 
     // Estado para Alerta Personalizada
     const [alertConfig, setAlertConfig] = useState({
@@ -38,6 +52,7 @@ const UserDashboard = () => {
     });
 
     const showAlert = (title, message, type = 'info', onConfirm = null, confirmText = 'Confirmar', options = {}) => {
+        if (!isCurrentSession()) return;
         setAlertConfig({
             visible: true,
             title,
@@ -50,17 +65,47 @@ const UserDashboard = () => {
     };
 
     useEffect(() => {
+        const effectToken = {};
+        sessionRef.current.mounted = true;
+        sessionRef.current.effectToken = effectToken;
+        const isCurrentEffect = () => isCurrentSession() && sessionRef.current.effectToken === effectToken;
+        setViewUserId(authUser?.id);
+        setTodayTurns([]);
+        todayTurnsRef.current = [];
+        setLastEntry(null);
+        pendingRef.current = [];
+        setPendingPunches([]);
+        expectedConfirmationRef.current = null;
+        deferredRealtimeRef.current = null;
+        verifiedViewRef.current = false;
+        setEntriesError(false);
+        setInitialLoading(true);
+        setLoading(false);
+        setSyncing(false);
+        setAlertConfig(previous => ({ ...previous, visible: false, onConfirm: null }));
         setupNotifications();
-        loadTodayEntries();
-        drainPending();
 
-        // Escuchar cambios de estado de la app (Primer plano / Segundo plano)
+        const retry = createAttendanceRetry({
+            userId: authUser?.id,
+            queue: getQueue(),
+            active: AppState.currentState === 'active',
+            setTimer: setTimeout,
+            cancelTimer: clearTimeout,
+            isCurrent: isCurrentEffect,
+            refresh: ({ updateReminders, lastConfirmed }) => loadTodayEntries(updateReminders, lastConfirmed, true),
+            onPending: applyPendingView,
+            onBusy: busy => {
+                if (busy) loadGeneration.current += 1;
+                setSyncing(busy);
+            },
+            onError: error => console.error('No se pudo sincronizar la cola de fichajes:', error),
+        });
+        retryRef.current = retry;
+        void retry.retry({ reload: true });
+
+        // En móviles solo se reintenta automáticamente mientras está en primer plano.
         const subscription = AppState.addEventListener('change', nextAppState => {
-            if (nextAppState === 'active' && !isGlobalClockingInProgress && !isClocking.current) {
-                // Silenciosamente refrescamos los datos al volver a la app
-                loadTodayEntries();
-                drainPending();
-            }
+            if (isCurrentEffect()) retry.setActive(nextAppState === 'active');
         });
 
         const channelConfig = {
@@ -73,14 +118,35 @@ const UserDashboard = () => {
         const channel = supabase
             .channel(`public:time_entries:${authUser?.id || 'current'}`)
             .on('postgres_changes', channelConfig, () => {
-                if (!isGlobalClockingInProgress && !isClocking.current) {
-                    loadTodayEntries();
+                if (!isCurrentEffect()) return;
+                if (isClocking.current) {
+                    // Coalescer los cambios hasta que la captura libere el bloqueo,
+                    // incluso si la ubicación falla o cambia la sesión.
+                    deferredRealtimeRef.current = () => {
+                        if (!isCurrentEffect()) return;
+                        if (isAttendanceWorkBusy()) void retry.retry({ reload: true });
+                        else void loadTodayEntries();
+                    };
+                } else if (!isAttendanceWorkBusy()) {
+                    void loadTodayEntries();
+                } else {
+                    // No perder cambios realtime mientras un reintento tiene el bloqueo.
+                    void retry.retry({ reload: true });
                 }
             })
             .subscribe();
 
         return () => {
+            if (sessionRef.current.effectToken === effectToken) {
+                sessionRef.current.mounted = false;
+                sessionRef.current.effectToken = null;
+            }
             loadGeneration.current += 1;
+            if (captureAttemptRef.current?.effectToken === effectToken) {
+                captureAttemptRef.current.controller.abort();
+            }
+            retry.stop();
+            if (retryRef.current === retry) retryRef.current = null;
             subscription.remove();
             supabase.removeChannel(channel);
         };
@@ -101,37 +167,56 @@ const UserDashboard = () => {
         return queueRef.current;
     };
 
+    const applyPendingView = pending => {
+        if (!isCurrentSession()) return;
+        pendingRef.current = pending;
+        setPendingPunches(pending);
+        retryRef.current?.setPending(pending);
+    };
+
     const syncPendingView = async userId => {
-        if (!userId) {
-            pendingRef.current = [];
-            setPendingPunches([]);
-            return;
-        }
+        const generation = loadGeneration.current;
+        if (!userId) return;
         try {
             const state = await getQueue().read(userId);
-            pendingRef.current = state.pending;
-            setPendingPunches(state.pending);
+            if (isCurrentSession() && generation === loadGeneration.current) applyPendingView(state.pending);
         } catch (error) {
-            console.error('No se pudo leer la cola de fichajes:', error);
+            if (isCurrentSession()) console.error('No se pudo leer la cola de fichajes:', error);
         }
     };
 
-    const drainPending = async () => {
-        const userId = authUser?.id;
-        if (!userId || isGlobalClockingInProgress || isClocking.current) return;
-        try {
-            const result = await getQueue().drain(userId);
-            await syncPendingView(userId);
-            if (result.sent > 0) await loadTodayEntries(false);
-        } catch (error) {
-            console.error('No se pudo sincronizar la cola de fichajes:', error);
-        }
-    };
-
-    const loadTodayEntries = async (updateReminders = true) => {
+    const loadTodayEntries = async (updateReminders = true, lastConfirmed = null, ownedByRetry = false) => {
+        if (!isCurrentSession()) return false;
         const generation = ++loadGeneration.current;
+        if (lastConfirmed) expectedConfirmationRef.current = lastConfirmed;
+        const expectedRef = expectedConfirmationRef.current;
+        const isCurrentLoad = () => isCurrentSession() && generation === loadGeneration.current;
         try {
             const { today: todayData, previous: prevData } = await loadDashboardEntries(supabase);
+            if (!isCurrentLoad()) return false;
+            const signedInId = authUser?.id;
+            const localState = signedInId ? await getQueue().read(signedInId) : null;
+            if (!isCurrentLoad()) return false;
+            // El último confirmado también sobrevive a un remontaje o cambio de cuenta.
+            const newestLocal = (localState?.confirmed || []).reduce((latest, row) =>
+                !latest || Date.parse(row.timestamp) > Date.parse(latest.timestamp) ? row : latest, null);
+            const expected = newestLocal && (!expectedRef || Date.parse(newestLocal.timestamp) > Date.parse(expectedRef.timestamp))
+                ? newestLocal : expectedRef;
+
+            // No habilitar un segundo fichaje si una lectura aún no refleja lo confirmado.
+            if (expected) {
+                const rows = [...(prevData || []), ...(todayData || [])];
+                const expectedTime = Date.parse(expected.timestamp);
+                const latestTime = rows.reduce((latest, row) => {
+                    const time = Date.parse(row.timestamp);
+                    return Number.isFinite(time) ? Math.max(latest, time) : latest;
+                }, -Infinity);
+                const represented = rows.some(row => typeof row.request_id === 'string' &&
+                    row.request_id.toLowerCase() === expected.request_id.toLowerCase());
+                if (latestTime < expectedTime || (latestTime === expectedTime && !represented)) {
+                    throw new Error('La lectura todavía no refleja el fichaje confirmado.');
+                }
+            }
 
             // Procesar turnos del día
             const turns = [];
@@ -157,29 +242,39 @@ const UserDashboard = () => {
             // Si no hay fichajes hoy, conservamos el último previo para detectar salidas olvidadas.
             if (!lastFoundEntry && prevData.length > 0) lastFoundEntry = prevData[0];
 
-            if (generation !== loadGeneration.current) return false;
+            // Un snapshot legible habilita la cola local en este dispositivo.
+            // Si no se puede leer, el fichaje offline queda deshabilitado.
+            let localPending = null;
+            if (signedInId) {
+                try {
+                    const snapshot = buildSnapshot([...(prevData || []), ...(todayData || [])]);
+                    const applied = snapshot && await getQueue().refresh(signedInId, snapshot);
+                    if (!isCurrentLoad()) return false;
+                    if (!applied) {
+                        if (!verifiedViewRef.current) setEntriesError(true);
+                        return false;
+                    }
+                    localPending = (await getQueue().read(signedInId)).pending;
+                } catch (error) {
+                    if (isCurrentLoad()) {
+                        console.error('No se pudo guardar el snapshot de fichajes:', error);
+                        if (!verifiedViewRef.current) setEntriesError(true);
+                    }
+                    return false;
+                }
+            }
+            if (!isCurrentLoad()) return false;
+            if (expectedConfirmationRef.current === expectedRef) expectedConfirmationRef.current = null;
+            verifiedViewRef.current = true;
             todayTurnsRef.current = turns;
             setEntriesError(false);
             setTodayTurns(turns);
             setLastEntry(lastFoundEntry);
-
-            // Un snapshot legible habilita la cola local en este dispositivo.
-            // Si no se puede leer, el fichaje offline queda deshabilitado.
-            const signedInId = authUser?.id;
-            if (signedInId) {
-                try {
-                    const snapshot = buildSnapshot([...(prevData || []), ...(todayData || [])]);
-                    if (snapshot && await getQueue().refresh(signedInId, snapshot)) {
-                        await syncPendingView(signedInId);
-                    }
-                } catch (error) {
-                    console.error('No se pudo guardar el snapshot de fichajes:', error);
-                }
-            }
+            if (localPending) applyPendingView(localPending);
 
             // Verificación de fichaje olvidado del día anterior (solo si no se está fichando ya)
             if (
-                !isGlobalClockingInProgress &&
+                (ownedByRetry || !isAttendanceWorkBusy()) &&
                 !isClocking.current &&
                 lastFoundEntry &&
                 lastFoundEntry.entry_type === 'entrada' &&
@@ -209,11 +304,13 @@ const UserDashboard = () => {
             }
             return true;
         } catch (error) {
-            console.error('Error cargando fichajes:', error);
-            if (generation === loadGeneration.current) setEntriesError(true);
+            if (isCurrentLoad()) {
+                console.error('Error cargando fichajes:', error);
+                setEntriesError(true);
+            }
             return false;
         } finally {
-            if (generation === loadGeneration.current) setInitialLoading(false);
+            if (isCurrentLoad()) setInitialLoading(false);
         }
     };
 
@@ -221,10 +318,11 @@ const UserDashboard = () => {
         // --- 1. GUARDIA ANTI-DOBLE CLIC SÍNCRONA (COMPONENTE + MÓDULO) ---
         // Usamos tanto un lock de módulo como un Ref para bloquear pulsaciones en el mismo milisegundo
         // incluso si el componente sufriera un re-montaje mientras espera la señal GPS.
-        if (isGlobalClockingInProgress || isClocking.current || loading || initialLoading || entriesError) return;
+        if (!isCurrentSession() || isClocking.current || loading || syncing || initialLoading || entriesError) return;
+        const releaseWork = tryAcquireAttendanceWork();
+        if (!releaseWork) return;
 
-        // Marcamos el bloqueo inmediatamente
-        isGlobalClockingInProgress = true;
+        // La captura y todos los reintentos comparten el bloqueo de módulo.
         isClocking.current = true;
         loadGeneration.current += 1;
         setLoading(true);
@@ -236,6 +334,7 @@ const UserDashboard = () => {
         const pendingHead = pending[0] || null;
         const pendingLast = pending.length > 0 ? pending[pending.length - 1].event : null;
         const currentlyIn = pendingLast ? pendingLast.entry_type === 'entrada' : serverIn;
+        let captureAttempt = null;
 
         try {
             // Validaciones iniciales (dentro del try para asegurar que el finally libere el bloqueo)
@@ -275,10 +374,11 @@ const UserDashboard = () => {
                         'Entendido',
                         { showCancelButton: false }
                     );
-                    return; // El bloque finally liberará loading, isClocking e isGlobalClockingInProgress
+                    return; // El bloque finally libera ambos bloqueos.
                 }
             }
             // --- FIN GEOLOCALIZACIÓN ---
+            if (!isCurrentSession()) return;
 
             let result = null;
             if (customTimestamp) {
@@ -288,14 +388,21 @@ const UserDashboard = () => {
                     showAlert('❌ Ups...', 'No se pudo verificar la sesión o los fichajes. No se envió el fichaje; inténtalo de nuevo.', 'error');
                     return;
                 }
+                if (!isCurrentSession()) return;
             } else {
-                // El fichaje se guarda en el teléfono antes de tocar la red.
+                // El fichaje se guarda antes de la red; solo se cancela al terminar esta sesión.
+                captureAttempt = { effectToken: sessionRef.current.effectToken, controller: new AbortController() };
+                captureAttemptRef.current = captureAttempt;
+                const isCurrentCapture = () => isCurrentSession() && captureAttemptRef.current === captureAttempt &&
+                    sessionRef.current.effectToken === captureAttempt.effectToken;
                 const captured = await getQueue().capture(authUser?.id, {
                     type,
                     location: locationData,
                     gpsTimeout: locationData.latitude === null,
-                });
+                }, { signal: captureAttempt.controller.signal });
+                if (!isCurrentCapture()) return;
                 await syncPendingView(authUser?.id);
+                if (!isCurrentCapture()) return;
 
                 if (captured.status === 'pending') {
                     showAlert('📥 Fichaje guardado', 'Se ha guardado en tu teléfono. Esperá a tener conexión: se enviará solo. No hace falta repetirlo.', 'info');
@@ -354,27 +461,35 @@ const UserDashboard = () => {
                     console.error('No se pudo cancelar el recordatorio:', error);
                 }
             }
-            await loadTodayEntries(); // Esperamos a que cargue antes de liberar el bloqueo
+            if (isCurrentSession()) await loadTodayEntries(); // No liberar el bloqueo antes de refrescar.
         } catch (error) {
             showAlert('❌ Ups...', `Hubo un inconveniente: ${error.message}`, 'error');
         } finally {
-            setLoading(false);
-            isClocking.current = false; // Liberamos el bloqueo síncrono de instancia
-            isGlobalClockingInProgress = false; // Liberamos el bloqueo síncrono de módulo
+            if (captureAttemptRef.current === captureAttempt) captureAttemptRef.current = null;
+            if (isCurrentSession()) setLoading(false);
+            isClocking.current = false;
+            const deferredRealtime = deferredRealtimeRef.current;
+            deferredRealtimeRef.current = null;
+            releaseWork();
+            deferredRealtime?.();
         }
     };
 
     // El diálogo correctivo puede confirmarse después de que termine una recarga.
     handleFichajeRef.current = handleFichaje;
 
+    // No mostrar datos de otra cuenta durante el cambio de sesión.
+    const sameViewUser = viewUserId === authUser?.id;
+    const visibleTurns = sameViewUser ? todayTurns : [];
+    const visiblePending = sameViewUser ? pendingPunches : [];
     // El último fichaje pendiente manda sobre lo que el servidor ya conoce.
-    const pendingHead = pendingPunches[0] || null;
-    const pendingLastPunch = pendingPunches.length > 0 ? pendingPunches[pendingPunches.length - 1].event : null;
+    const pendingHead = visiblePending[0] || null;
+    const pendingLastPunch = visiblePending.length > 0 ? visiblePending[visiblePending.length - 1].event : null;
     const pendingBlocked = Boolean(pendingHead && pendingHead.conflict);
     const effectiveIn = pendingLastPunch
         ? pendingLastPunch.entry_type === 'entrada'
-        : todayTurns.length > 0 && !todayTurns[todayTurns.length - 1].salida;
-    const actionsLocked = pendingBlocked || loading || initialLoading || entriesError;
+        : visibleTurns.length > 0 && !visibleTurns[visibleTurns.length - 1].salida;
+    const actionsLocked = !sameViewUser || pendingBlocked || loading || syncing || initialLoading || entriesError;
 
     return (
         <BackgroundBlur>
@@ -410,22 +525,22 @@ const UserDashboard = () => {
                             <Text style={[styles.statusLabel, { textAlign: 'center', marginTop: 10 }]}>
                                 No se pudieron actualizar tus fichajes. Reintenta la carga antes de fichar.
                             </Text>
-                        ) : todayTurns.length === 0 ? (
+                        ) : visibleTurns.length === 0 ? (
                             <Text style={[styles.statusLabel, { textAlign: 'center', marginTop: 10 }]}>
                                 No hay registros para hoy
                             </Text>
                         ) : (
-                            todayTurns.map((turn, index) => (
+                            visibleTurns.map((turn, index) => (
                                 <View key={index} style={[styles.turnRow, index > 0 && styles.turnBorder]}>
                                     <View style={styles.statusItem}>
-                                        <Text style={styles.statusLabel}>Entrada {todayTurns.length > 1 ? `#${index + 1}` : ''}</Text>
+                                        <Text style={styles.statusLabel}>Entrada {visibleTurns.length > 1 ? `#${index + 1}` : ''}</Text>
                                         <Text style={[styles.statusTime, styles.textSuccess]}>
                                             {formatTime(new Date(turn.entrada.timestamp))}
                                         </Text>
                                     </View>
                                     <View style={styles.divider} />
                                     <View style={styles.statusItem}>
-                                        <Text style={styles.statusLabel}>Salida {todayTurns.length > 1 ? `#${index + 1}` : ''}</Text>
+                                        <Text style={styles.statusLabel}>Salida {visibleTurns.length > 1 ? `#${index + 1}` : ''}</Text>
                                         <Text style={[styles.statusTime, turn.salida ? styles.textError : styles.textGray]}>
                                             {turn.salida ? formatTime(new Date(turn.salida.timestamp)) : '--:--'}
                                         </Text>
@@ -435,7 +550,7 @@ const UserDashboard = () => {
                         )}
                     </View>
 
-                    {pendingPunches.length > 0 && (
+                    {visiblePending.length > 0 && (
                         <View style={{ alignItems: 'center' }}>
                             <View style={{
                                 width: '100%',
@@ -448,13 +563,28 @@ const UserDashboard = () => {
                                 borderColor: 'rgba(245, 158, 11, 0.45)'
                             }}>
                                 <Text style={{ color: '#f59e0b', fontWeight: '700', fontSize: 13, marginBottom: 6 }}>
-                                    {pendingPunches.length === 1 ? '1 fichaje sin confirmar' : `${pendingPunches.length} fichajes sin confirmar`}
+                                    {visiblePending.length === 1 ? '1 fichaje sin confirmar' : `${visiblePending.length} fichajes sin confirmar`}
                                 </Text>
-                                {pendingPunches.map(item => (
+                                {visiblePending.map(item => (
                                     <Text key={item.event.request_id} style={{ color: '#e5e7eb', fontSize: 12, marginTop: 2 }}>
                                         {`${item.event.entry_type === 'entrada' ? 'Entrada' : 'Salida'} ${formatTime(new Date(item.event.timestamp))}${item.conflict ? ' · requiere revisión' : ' · esperando conexión'}`}
                                     </Text>
                                 ))}
+                                {pendingBlocked ? (
+                                    <Text style={{ color: '#f59e0b', fontSize: 12, marginTop: 8 }}>
+                                        Este fichaje requiere revisión. Consulta con tu responsable.
+                                    </Text>
+                                ) : (
+                                    <TouchableOpacity
+                                        onPress={() => { void retryRef.current?.retry({ reload: true, explicit: true }); }}
+                                        disabled={loading || syncing || initialLoading}
+                                        style={{ marginTop: 10, opacity: loading || syncing || initialLoading ? 0.5 : 1 }}
+                                    >
+                                        <Text style={{ color: '#f59e0b', fontWeight: '700', fontSize: 12 }}>
+                                            REINTENTAR SINCRONIZACIÓN
+                                        </Text>
+                                    </TouchableOpacity>
+                                )}
                             </View>
                         </View>
                     )}
@@ -462,8 +592,8 @@ const UserDashboard = () => {
                     <View style={styles.actionsContainer}>
                         {entriesError && (
                             <TouchableOpacity
-                                onPress={() => { setInitialLoading(true); loadTodayEntries(); }}
-                                disabled={loading || initialLoading}
+                                onPress={() => { setInitialLoading(true); void retryRef.current?.retry({ reload: true, explicit: true }); }}
+                                disabled={loading || syncing || initialLoading}
                                 style={[styles.actionButton, styles.btnError]}
                             >
                                 <Text style={styles.actionButtonTitle}>REINTENTAR CARGA</Text>
@@ -500,6 +630,7 @@ const UserDashboard = () => {
 
             <CustomAlert
                 {...alertConfig}
+                visible={sameViewUser && alertConfig.visible}
                 onClose={() => setAlertConfig(prev => ({ ...prev, visible: false }))}
             />
         </BackgroundBlur>

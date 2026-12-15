@@ -77,6 +77,67 @@ test('a captured punch is stored before it is sent and confirmed once', async ()
   assert.equal(state.confirmed.length, 1);
 });
 
+test('a canceled capture retains the FIFO and original ids for a later retry', async () => {
+  const { queue, calls, supabase } = await setup({ rpc: unknownTransport() });
+  await queue.capture(USER, { type: 'entrada', location, timestamp: T1, requestId: ID1 });
+  calls.length = 0;
+  supabase.rpc = (name, params) => rpcBuilder(() => { calls.push({ name, params }); return registered()(params); });
+  const controller = new AbortController();
+  controller.abort();
+  const result = await queue.capture(USER, { type: 'salida', location, timestamp: T2, requestId: ID2 }, { signal: controller.signal });
+
+  assert.equal(result.status, 'pending');
+  assert.equal(result.requestId, ID2);
+  assert.equal(calls.length, 0);
+  assert.deepEqual((await queue.read(USER)).pending.map(item => item.event.request_id), [ID1, ID2]);
+
+  assert.equal((await queue.drain(USER)).outcome, 'confirmed');
+  assert.deepEqual(calls.map(call => call.params.p_request_id), [ID1, ID2]);
+  assert.equal((await queue.read(USER)).pending.length, 0);
+});
+
+test('cancellation during the durable write still stores the punch before deferring the send', async t => {
+  const { queue, storage, calls } = await setup();
+  const writeItem = storage.setItem;
+  let releaseWrite;
+  let notifyWrite;
+  const waiting = new Promise(resolve => { notifyWrite = resolve; });
+  const blocked = new Promise(resolve => { releaseWrite = resolve; });
+  t.after(() => releaseWrite());
+  storage.setItem = async (key, value) => { notifyWrite(); await blocked; return writeItem(key, value); };
+  const controller = new AbortController();
+  const capture = queue.capture(USER, { type: 'entrada', location, timestamp: T1, requestId: ID1 }, { signal: controller.signal });
+  await waiting;
+  controller.abort();
+  releaseWrite();
+
+  const result = await capture;
+  assert.equal(result.status, 'pending');
+  assert.equal(result.requestId, ID1);
+  assert.equal(calls.length, 0);
+  assert.deepEqual((await queue.read(USER)).pending.map(item => item.event.request_id), [ID1]);
+});
+
+test('cancellation after one confirmed head leaves the captured FIFO tail pending', async () => {
+  const { queue, calls, supabase } = await setup({ rpc: unknownTransport() });
+  await queue.capture(USER, { type: 'entrada', location, timestamp: T1, requestId: ID1 });
+  calls.length = 0;
+  const controller = new AbortController();
+  supabase.rpc = (name, params) => rpcBuilder(() => {
+    calls.push({ name, params });
+    controller.abort();
+    return registered()(params);
+  });
+  const result = await queue.capture(USER, { type: 'salida', location, timestamp: T2, requestId: ID2 }, { signal: controller.signal });
+
+  assert.equal(result.status, 'pending');
+  assert.deepEqual(calls.map(call => call.params.p_request_id), [ID1]);
+  assert.deepEqual((await queue.read(USER)).pending.map(item => item.event.request_id), [ID2]);
+  supabase.rpc = (name, params) => rpcBuilder(() => { calls.push({ name, params }); return registered()(params); });
+  assert.equal((await queue.drain(USER)).outcome, 'confirmed');
+  assert.deepEqual(calls.map(call => call.params.p_request_id), [ID1, ID2]);
+});
+
 test('legacy capture keeps its outcomes through the real Supabase client without a lifecycle signal', async t => {
   const { createClient } = require('@supabase/supabase-js');
   const { createAttendanceQueue } = await load();

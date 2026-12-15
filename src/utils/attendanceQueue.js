@@ -156,7 +156,7 @@ export const createAttendanceQueue = ({ storage, supabase, project = ATTENDANCE_
         gpsTimeout = false,
         timestamp = new Date().toISOString(),
         requestId,
-    } = {}) => {
+    } = {}, { signal } = {}) => {
         const event = {
             request_id: requestId ?? randomUuid(),
             entry_type: type,
@@ -182,7 +182,7 @@ export const createAttendanceQueue = ({ storage, supabase, project = ATTENDANCE_
 
         let drained;
         try {
-            drained = await drain(userId);
+            drained = await drain(userId, { signal });
         } catch (error) {
             // Un fichaje ya guardado nunca se pierde por un fallo al enviarlo.
             return { status: 'pending', requestId: event.request_id, reason: error?.message };
@@ -190,7 +190,7 @@ export const createAttendanceQueue = ({ storage, supabase, project = ATTENDANCE_
         if (drained.outcome === 'confirmed') {
             return { status: 'confirmed', requestId: event.request_id };
         }
-        if (drained.outcome === 'unknown') {
+        if (drained.outcome === 'unknown' || drained.outcome === 'deferred') {
             return { status: 'pending', requestId: event.request_id, reason: drained.reason };
         }
         return { status: drained.outcome, requestId: event.request_id, reason: drained.reason };
