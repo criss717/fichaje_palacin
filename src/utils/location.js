@@ -9,20 +9,29 @@ const requireEnabledLocationServices = enabled => {
     if (enabled !== true) throw new Error('LOCATION_UNAVAILABLE');
 };
 
-const getTimeoutFallback = async device_type => {
+const getTimeoutFallback = async (device_type, log = () => {}) => {
     let timerId;
     try {
+        log('fallback: consultando servicios y permiso');
         const timeout = new Promise((_, reject) => {
-            timerId = setTimeout(() => reject(new Error('LOCATION_UNAVAILABLE')), PERMISSION_RECHECK_TIMEOUT_MS);
+            timerId = setTimeout(() => {
+                log('fallback: timeout');
+                reject(new Error('LOCATION_UNAVAILABLE'));
+            }, PERMISSION_RECHECK_TIMEOUT_MS);
         });
         // Sin volver a mostrar el diálogo: el usuario pudo cambiar los ajustes durante la espera.
         const [servicesEnabled, permission] = await Promise.race([
             Promise.all([Location.hasServicesEnabledAsync(), Location.getForegroundPermissionsAsync()]),
             timeout,
         ]);
+        log('fallback: respuesta', 'servicesEnabled=' + servicesEnabled + ' status=' + permission.status);
         requireEnabledLocationServices(servicesEnabled);
         if (permission.status !== 'granted') throw new Error('PERMISSION_DENIED');
+        log('fallback: devolviendo posicion nula');
         return { latitude: null, longitude: null, accuracy: null, device_type };
+    } catch (error) {
+        log('fallback: error', error?.message ?? String(error));
+        throw error;
     } finally {
         clearTimeout(timerId);
     }
@@ -39,11 +48,36 @@ const getTimeoutFallback = async device_type => {
  * @throws {Error} Con mensaje 'LOCATION_UNAVAILABLE' para cualquier otro fallo de posición.
  */
 export const getCurrentLocation = async ({ allowTimeoutWithoutPosition = false } = {}) => {
+    const startedAt = Date.now();
+    const log = (stage, details = '') => {
+        console.log('[ubicacion] +' + (Date.now() - startedAt) + 'ms ' + stage + (details ? ' ' + details : ''));
+    };
+
+    log('inicio', 'platform=' + Platform.OS + ' allowTimeoutWithoutPosition=' + allowTimeoutWithoutPosition);
+
     // 1. Comprobar si los servicios de ubicación del sistema están activados
-    requireEnabledLocationServices(await Location.hasServicesEnabledAsync());
+    log('servicios: consultando');
+    let servicesEnabled;
+    try {
+        servicesEnabled = await Location.hasServicesEnabledAsync();
+    } catch (error) {
+        log('servicios: error', error?.message ?? String(error));
+        throw error;
+    }
+    log('servicios: resultado', 'enabled=' + servicesEnabled);
+    requireEnabledLocationServices(servicesEnabled);
 
     // 2. Solicitar permiso de la app
-    const { status } = await Location.requestForegroundPermissionsAsync();
+    log('permiso: solicitando');
+    let permission;
+    try {
+        permission = await Location.requestForegroundPermissionsAsync();
+    } catch (error) {
+        log('permiso: error', error?.message ?? String(error));
+        throw error;
+    }
+    log('permiso: respuesta', 'status=' + permission.status + ' accuracy=' + (permission.android?.accuracy ?? 'n/a'));
+    const { status } = permission;
     if (status !== 'granted') {
         throw new Error('PERMISSION_DENIED');
     }
@@ -54,21 +88,37 @@ export const getCurrentLocation = async ({ allowTimeoutWithoutPosition = false }
     let timeoutId;
     try {
         const timeout = new Promise((_, reject) => {
-            timeoutId = setTimeout(() => reject(deadline), POSITION_TIMEOUT_MS);
+            timeoutId = setTimeout(() => {
+                log('posicion: timeout JS');
+                reject(deadline);
+            }, POSITION_TIMEOUT_MS);
         });
+        log('posicion: solicitando', 'timeout=' + POSITION_TIMEOUT_MS + 'ms accuracy=Balanced');
+        const nativeRequestStartedAt = Date.now();
         const position = await Promise.race([
             Location.getCurrentPositionAsync({
                 accuracy: Location.Accuracy.Balanced,
                 mayShowUserSettingsDialog: false,
-            }),
+            }).then(
+                result => {
+                    log('posicion: tarea nativa resuelta', 'en ' + (Date.now() - nativeRequestStartedAt) + 'ms');
+                    return result;
+                },
+                error => {
+                    log('posicion: tarea nativa rechazada', (Date.now() - nativeRequestStartedAt) + 'ms ' + (error?.message ?? String(error)));
+                    throw error;
+                }
+            ),
             timeout,
         ]);
 
         const { latitude, longitude, accuracy } = position.coords;
         if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+            log('posicion: invalida', 'accuracy=' + accuracy);
             throw new Error('LOCATION_UNAVAILABLE');
         }
 
+        log('posicion: recibida', 'accuracy=' + accuracy);
         return {
             latitude,
             longitude,
@@ -78,9 +128,13 @@ export const getCurrentLocation = async ({ allowTimeoutWithoutPosition = false }
     } catch (err) {
         // Un error del proveedor nunca equivale al vencimiento del plazo local.
         if (err === deadline) {
-            if (allowTimeoutWithoutPosition) return getTimeoutFallback(device_type);
+            if (allowTimeoutWithoutPosition) {
+                log('posicion: vencida, usando fallback');
+                return getTimeoutFallback(device_type, log);
+            }
             throw err;
         }
+        log('posicion: error', err?.message ?? String(err));
         throw new Error('LOCATION_UNAVAILABLE');
     } finally {
         clearTimeout(timeoutId);

@@ -49,14 +49,21 @@ const auth = ({ userId = USER, error = null } = {}) => ({
   },
 });
 
+const rpcBuilder = execute => ({
+  abortSignal(signal) { this.signal = signal; return this; },
+  then(resolve, reject) { return Promise.resolve().then(() => execute(this.signal)).then(resolve, reject); },
+});
+
 const supabaseStub = ({ getUser, rpc } = {}) => {
   const calls = [];
   return {
     calls,
     auth: { getUser: getUser ?? auth().getUser },
     rpc(name, params) {
-      calls.push({ name, params });
-      return Promise.resolve(typeof rpc === 'function' ? rpc(name, params) : rpc);
+      return rpcBuilder(() => {
+        calls.push({ name, params });
+        return typeof rpc === 'function' ? rpc(name, params) : rpc;
+      });
     },
   };
 };
@@ -67,6 +74,137 @@ const registered = (status = 'registered') => ({
   data: { status, request_id: ID1, id: SERVER },
   error: null,
   status: 200,
+});
+
+test('direct guarded sync refuses missing or malformed lifecycle signals before auth', async () => {
+  const { syncPendingPunch } = await load();
+  const { storage, outbox } = await seed([event(ID1, 'entrada', '2026-01-01T10:00:00.000Z')]);
+  const before = bytes(storage);
+  let authCalls = 0;
+  const supabase = supabaseStub({ getUser: async () => { authCalls++; return auth().getUser(); }, rpc: registered() });
+  const forged = Object.assign(Object.create(AbortSignal.prototype), { addEventListener() {}, removeEventListener() {} });
+  Object.defineProperty(forged, 'aborted', { value: false });
+  const overridden = ['aborted', 'addEventListener', 'removeEventListener'].map(name => {
+    const signal = new AbortController().signal;
+    Object.defineProperty(signal, name, { value: name === 'aborted' ? false : () => {} });
+    return signal;
+  });
+  for (const signal of [undefined, null, {}, { aborted: false, addEventListener() {}, removeEventListener() {} }, Object.create(AbortSignal.prototype), forged, ...overridden]) {
+    assert.equal((await syncPendingPunch({ supabase, outbox, userId: USER, canSubmit: () => true, signal })).status, 'deferred');
+  }
+  assert.equal(authCalls, 0);
+  assert.equal(supabase.calls.length, 0);
+  assert.equal(bytes(storage), before);
+});
+
+for (const [runtime, Controller] of [['native', globalThis.AbortController], ['polyfill', require('abort-controller')]]) {
+ test(`real SDK token lookup receives lifecycle abort after the paired guard changes (${runtime})`, async t => {
+  const previous = globalThis.AbortController; globalThis.AbortController = Controller;
+  t.after(() => { globalThis.AbortController = previous; });
+  const { createClient } = require('@supabase/supabase-js');
+  const { syncPendingPunch } = await load();
+  const { storage, outbox } = await seed([event(ID1, 'entrada', '2026-01-01T10:00:00.000Z')]);
+  const before = bytes(storage);
+  let release, entered, aborted, posts = 0;
+  const held = new Promise(resolve => { release = resolve; });
+  const waiting = new Promise(resolve => { entered = resolve; });
+  t.after(() => release());
+  const supabase = createClient('https://attendance.invalid', 'test-key', {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    global: { async fetch(_url, init) {
+      aborted = init.signal?.aborted === true;
+      if (aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      posts++;
+      return new Response(JSON.stringify(registered().data), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    } },
+  });
+  supabase.auth.getUser = auth().getUser;
+  supabase.auth.getSession = async () => { entered(); await held; return { data: { session: null }, error: null }; };
+  let active = true;
+  const controller = new AbortController();
+  const pending = syncPendingPunch({ supabase, outbox, userId: USER, canSubmit: () => active, signal: controller.signal });
+  await waiting;
+  active = false;
+  controller.abort();
+  release();
+  assert.equal((await pending).status, 'unknown');
+  assert.equal(aborted, true);
+  assert.equal(posts, 0);
+  assert.equal(bytes(storage), before);
+  assert.equal((await outbox.read(USER)).pending[0].event.request_id, ID1);
+ });
+}
+
+test('the real Supabase RPC transport is aborted before timeout releases the caller, then replays the same id', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { createClient } = require('@supabase/supabase-js');
+  const { syncPendingPunch } = await load();
+  const { outbox } = await seed([event(ID1, 'entrada', '2026-01-01T10:00:00.000Z')]);
+  let started;
+  const firstStarted = new Promise(resolve => { started = resolve; });
+  const requests = [];
+  let active = 0;
+  let aborts = 0;
+  const supabase = createClient('https://attendance.invalid', 'test-key', {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    global: { fetch(_url, init) {
+      requests.push({ signal: init.signal, body: JSON.parse(init.body) });
+      if (requests.length === 1) {
+        active += 1;
+        started();
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => {
+            active -= 1;
+            aborts += 1;
+            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+          }, { once: true });
+        });
+      }
+      assert.equal(active, 0, 'the previous transport must be aborted before reuse');
+      return Promise.resolve(new Response(JSON.stringify(registered('already_registered').data), {
+        status: 200, headers: { 'Content-Type': 'application/json' },
+      }));
+    } },
+  });
+  supabase.auth.getUser = auth().getUser;
+
+  const first = syncPendingPunch({ supabase, outbox, userId: USER, duration: 1000 });
+  await firstStarted;
+  t.mock.timers.tick(1000);
+  const uncertain = await first;
+  assert.equal(uncertain.status, 'unknown');
+  assert.equal(aborts, 1, 'timeout must abort the actual fetch before the caller can release its lock');
+  assert.equal(requests[0].signal.aborted, true);
+  assert.equal((await outbox.read(USER)).pending[0].event.request_id, ID1);
+
+  const replay = await syncPendingPunch({ supabase, outbox, userId: USER, duration: 1000 });
+  assert.equal(replay.status, 'confirmed');
+  assert.deepEqual(requests.map(request => request.body.p_request_id), [ID1, ID1]);
+  assert.equal((await outbox.read(USER)).pending.length, 0);
+});
+
+test('the real Supabase RPC transport preserves registered response semantics', async () => {
+  const { createClient } = require('@supabase/supabase-js');
+  const { syncPendingPunch } = await load();
+  const { outbox } = await seed([event(ID1, 'entrada', '2026-01-01T10:00:00.000Z')]);
+  let signal;
+  const supabase = createClient('https://attendance.invalid', 'test-key', {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    global: { fetch(_url, init) {
+      signal = init.signal;
+      return Promise.resolve(new Response(JSON.stringify(registered().data), {
+        status: 200, headers: { 'Content-Type': 'application/json' },
+      }));
+    } },
+  });
+  supabase.auth.getUser = auth().getUser;
+
+  const result = await syncPendingPunch({ supabase, outbox, userId: USER });
+  assert.equal(result.status, 'confirmed');
+  assert.equal(result.serverId, SERVER);
+  assert.ok(signal, 'the actual PostgREST request must carry an abort signal');
+  assert.equal(signal.aborted, false);
+  assert.equal((await outbox.read(USER)).pending.length, 0);
 });
 
 test('an empty queue sends nothing', async () => {

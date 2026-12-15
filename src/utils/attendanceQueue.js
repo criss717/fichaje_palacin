@@ -8,6 +8,21 @@ import { syncPendingPunch } from './attendanceRpc.js';
  */
 export const ATTENDANCE_QUEUE_SCOPE = 'fichaje-palacin';
 const MAX_DRAIN_PER_CALL = 20;
+const snapshotTails = new Map();
+
+// A read and replacement must stay together across queue instances in this
+// runtime, including an old mount finishing while a new mount is loading.
+const serializeSnapshot = (project, userId, work) => {
+    const key = JSON.stringify([project, userId]);
+    const previous = snapshotTails.get(key) || Promise.resolve();
+    const run = previous.then(work);
+    const tail = run.then(() => undefined, () => undefined);
+    snapshotTails.set(key, tail);
+    tail.then(() => {
+        if (snapshotTails.get(key) === tail) snapshotTails.delete(key);
+    });
+    return run;
+};
 
 const randomUuid = () => {
     const bytes = new Array(16);
@@ -75,13 +90,13 @@ const DRAIN_OUTCOME = {
     invalid: 'invalid',
     unknown: 'unknown',
     'identity-mismatch': 'identity-mismatch',
+    deferred: 'deferred',
 };
 
 export const createAttendanceQueue = ({ storage, supabase, project = ATTENDANCE_QUEUE_SCOPE } = {}) => {
     if (!storage) throw new Error('Invalid storage');
     if (!supabase) throw new Error('Invalid supabase client');
     const outbox = createAttendanceOutbox(storage, { scope: project });
-    const lastApplied = new Map();
     let refreshChain = Promise.resolve();
 
     const read = userId => outbox.read(userId);
@@ -99,27 +114,27 @@ export const createAttendanceQueue = ({ storage, supabase, project = ATTENDANCE_
         if (rawLatest !== null && !latest) return false;
 
         const incoming = latest ? timeOf(latest.timestamp) : null;
-        const previous = lastApplied.get(userId);
-        if (previous !== undefined && (incoming === null || incoming < previous)) return false;
+        const previousRow = (await outbox.read(userId)).snapshot?.latest;
+        const previous = previousRow ? timeOf(previousRow.timestamp) : null;
+        if (previous !== null && (incoming === null || incoming < previous)) return false;
 
         await outbox.replaceSnapshot(userId, { entries, latest });
-        lastApplied.set(userId, incoming === null ? (previous ?? 0) : incoming);
         return true;
     };
 
-    // Serialised so two refreshes can never land out of order.
+    // Serialize within this queue and across instances for the same account.
     const refresh = (userId, snapshot) => {
-        const run = refreshChain.then(() => applySnapshot(userId, snapshot));
+        const run = refreshChain.then(() => serializeSnapshot(project, userId, () => applySnapshot(userId, snapshot)));
         refreshChain = run.then(() => undefined, () => undefined);
         return run;
     };
 
-    const drain = async (userId, { limit = MAX_DRAIN_PER_CALL } = {}) => {
+    const drain = async (userId, { limit = MAX_DRAIN_PER_CALL, canSubmit, signal } = {}) => {
         let sent = 0;
         let outcome = 'idle';
         let reason;
         while (sent < limit) {
-            const result = await syncPendingPunch({ supabase, outbox, userId });
+            const result = await syncPendingPunch({ supabase, outbox, userId, canSubmit, signal });
             if (result.status === 'idle') {
                 outcome = sent > 0 ? 'confirmed' : 'idle';
                 break;
@@ -141,7 +156,7 @@ export const createAttendanceQueue = ({ storage, supabase, project = ATTENDANCE_
         gpsTimeout = false,
         timestamp = new Date().toISOString(),
         requestId,
-    } = {}) => {
+    } = {}, { signal } = {}) => {
         const event = {
             request_id: requestId ?? randomUuid(),
             entry_type: type,
@@ -167,7 +182,7 @@ export const createAttendanceQueue = ({ storage, supabase, project = ATTENDANCE_
 
         let drained;
         try {
-            drained = await drain(userId);
+            drained = await drain(userId, { signal });
         } catch (error) {
             // Un fichaje ya guardado nunca se pierde por un fallo al enviarlo.
             return { status: 'pending', requestId: event.request_id, reason: error?.message };
@@ -175,7 +190,7 @@ export const createAttendanceQueue = ({ storage, supabase, project = ATTENDANCE_
         if (drained.outcome === 'confirmed') {
             return { status: 'confirmed', requestId: event.request_id };
         }
-        if (drained.outcome === 'unknown') {
+        if (drained.outcome === 'unknown' || drained.outcome === 'deferred') {
             return { status: 'pending', requestId: event.request_id, reason: drained.reason };
         }
         return { status: drained.outcome, requestId: event.request_id, reason: drained.reason };
