@@ -67,18 +67,33 @@ export const getCurrentLocation = async ({ allowTimeoutWithoutPosition = false }
     log('servicios: resultado', 'enabled=' + servicesEnabled);
     requireEnabledLocationServices(servicesEnabled);
 
-    // 2. Solicitar permiso de la app
-    log('permiso: solicitando');
+    // 2. Permiso de la app: consultar el estado actual y solo pedir si falta.
+    // En Android 17, requestPermissions con FINE+COARSE ya concedidos puede no volver
+    // hasta cambiar de ciclo de vida; evitar esa llamada cuando el permiso ya esta concedido.
+    log('permiso: consultando estado actual');
     let permission;
     try {
-        permission = await Location.requestForegroundPermissionsAsync();
+        permission = await Location.getForegroundPermissionsAsync();
     } catch (error) {
-        log('permiso: error', error?.message ?? String(error));
+        log('permiso: error consultando', error?.message ?? String(error));
         throw error;
     }
-    log('permiso: respuesta', 'status=' + permission.status + ' accuracy=' + (permission.android?.accuracy ?? 'n/a'));
-    const { status } = permission;
-    if (status !== 'granted') {
+    log('permiso: estado actual', 'status=' + permission.status + ' accuracy=' + (permission.android?.accuracy ?? 'n/a'));
+
+    if (permission.status !== 'granted') {
+        log('permiso: solicitando');
+        try {
+            permission = await Location.requestForegroundPermissionsAsync();
+        } catch (error) {
+            log('permiso: error', error?.message ?? String(error));
+            throw error;
+        }
+        log('permiso: respuesta', 'status=' + permission.status + ' accuracy=' + (permission.android?.accuracy ?? 'n/a'));
+    } else {
+        log('permiso: ya concedido, no se solicita');
+    }
+
+    if (permission.status !== 'granted') {
         throw new Error('PERMISSION_DENIED');
     }
 
