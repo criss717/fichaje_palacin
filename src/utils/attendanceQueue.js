@@ -129,7 +129,7 @@ export const createAttendanceQueue = ({ storage, supabase, project = ATTENDANCE_
         return run;
     };
 
-    const drain = async (userId, { limit = MAX_DRAIN_PER_CALL, canSubmit = () => true, signal } = {}) => {
+    const drain = async (userId, { limit = MAX_DRAIN_PER_CALL, canSubmit, signal } = {}) => {
         let sent = 0;
         let outcome = 'idle';
         let reason;

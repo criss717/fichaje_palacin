@@ -139,7 +139,7 @@ test('an optional submission guard defers the FIFO head without changing the pri
   calls.length = 0;
   supabase.rpc = (name, params) => rpcBuilder(() => { calls.push({ name, params }); return registered()(params); });
 
-  const deferred = await queue.drain(USER, { canSubmit: () => false });
+  const deferred = await queue.drain(USER, { canSubmit: () => false, signal: new AbortController().signal });
   assert.equal(deferred.outcome, 'deferred');
   assert.equal(deferred.sent, 0);
   assert.equal(calls.length, 0);
@@ -149,6 +149,25 @@ test('an optional submission guard defers the FIFO head without changing the pri
   assert.equal(retried.outcome, 'confirmed');
   assert.equal(calls[0].params.p_request_id, ID1);
   assert.equal((await queue.read(USER)).pending.length, 0);
+});
+
+test('a guard without an abortable signal cannot authenticate, send, or change the FIFO', async () => {
+  const { queue, storage, calls, supabase } = await setup({ rpc: unknownTransport() });
+  await queue.capture(USER, { type: 'entrada', location, timestamp: T1, requestId: ID1 });
+  const before = JSON.stringify([...storage.values]);
+  calls.length = 0;
+  let authCalls = 0;
+  supabase.auth.getUser = async () => { authCalls++; return { data: { user: { id: USER } }, error: null }; };
+  supabase.rpc = (name, params) => rpcBuilder(() => { calls.push({ name, params }); return registered()(params); });
+  for (const signal of [undefined, null, {}, { aborted: false }]) {
+    const result = await queue.drain(USER, { canSubmit: () => true, signal });
+    assert.equal(result.outcome, 'deferred');
+    assert.equal(result.sent, 0);
+  }
+  assert.equal(authCalls, 0);
+  assert.equal(calls.length, 0);
+  assert.equal(JSON.stringify([...storage.values]), before);
+  assert.equal((await queue.read(USER)).pending[0].event.request_id, ID1);
 });
 
 test('a drain sends pending punches in order and stops at the first doubtful one', async () => {
