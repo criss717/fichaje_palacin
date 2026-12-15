@@ -315,12 +315,20 @@ const UserDashboard = () => {
     };
 
     const handleFichaje = async (type, customTimestamp = null) => {
+        console.log('[fichaje] toque type=' + type + ' correctivo=' + Boolean(customTimestamp));
         // --- 1. GUARDIA ANTI-DOBLE CLIC SÍNCRONA (COMPONENTE + MÓDULO) ---
         // Usamos tanto un lock de módulo como un Ref para bloquear pulsaciones en el mismo milisegundo
         // incluso si el componente sufriera un re-montaje mientras espera la señal GPS.
-        if (!isCurrentSession() || isClocking.current || loading || syncing || initialLoading || entriesError) return;
+        if (!isCurrentSession() || isClocking.current || loading || syncing || initialLoading || entriesError) {
+            console.log('[fichaje] toque ignorado por guardia', 'session=' + isCurrentSession() + ' clocking=' + isClocking.current + ' loading=' + loading + ' syncing=' + syncing + ' initialLoading=' + initialLoading + ' entriesError=' + entriesError);
+            return;
+        }
         const releaseWork = tryAcquireAttendanceWork();
-        if (!releaseWork) return;
+        if (!releaseWork) {
+            console.log('[fichaje] toque ignorado: trabajo de fichaje ocupado');
+            return;
+        }
+        console.log('[fichaje] inicio permitido');
 
         // La captura y todos los reintentos comparten el bloqueo de módulo.
         isClocking.current = true;
@@ -357,7 +365,9 @@ const UserDashboard = () => {
             let locationData = {};
             if (!customTimestamp) {
                 try {
+                    console.log('[fichaje] pidiendo ubicacion');
                     const loc = await getCurrentLocation({ allowTimeoutWithoutPosition: true });
+                    console.log('[fichaje] ubicacion obtenida', loc.latitude === null ? 'sin_coordenadas_timeout' : 'con_coordenadas accuracy=' + loc.accuracy);
                     locationData = {
                         latitude: loc.latitude,
                         longitude: loc.longitude,
@@ -365,6 +375,7 @@ const UserDashboard = () => {
                         device_type: loc.device_type,
                     };
                 } catch (locError) {
+                    console.log('[fichaje] ubicacion fallo', locError?.message ?? String(locError));
                     // Solo el plazo de posición vencido permite continuar sin coordenadas.
                     showAlert(
                         '📍 Ubicación Requerida',
@@ -378,6 +389,7 @@ const UserDashboard = () => {
                 }
             }
             // --- FIN GEOLOCALIZACIÓN ---
+            console.log('[fichaje] continuando tras ubicacion', customTimestamp ? 'correctivo' : 'normal');
             if (!isCurrentSession()) return;
 
             let result = null;
@@ -465,6 +477,7 @@ const UserDashboard = () => {
         } catch (error) {
             showAlert('❌ Ups...', `Hubo un inconveniente: ${error.message}`, 'error');
         } finally {
+            console.log('[fichaje] fin: liberando bloqueo');
             if (captureAttemptRef.current === captureAttempt) captureAttemptRef.current = null;
             if (isCurrentSession()) setLoading(false);
             isClocking.current = false;
