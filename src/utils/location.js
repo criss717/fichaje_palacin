@@ -4,6 +4,10 @@ import { Platform } from 'react-native';
 const POSITION_TIMEOUT_MS = 15000;
 const PERMISSION_RECHECK_TIMEOUT_MS = 2000;
 
+// La cache del sistema evita esperar un fix nuevo en fichajes seguidos.
+const CACHED_POSITION_MAX_AGE_MS = 60000;
+const CACHED_POSITION_REQUIRED_ACCURACY_M = 100;
+
 const requireEnabledLocationServices = enabled => {
     if (enabled === false) throw new Error('GPS_DISABLED');
     if (enabled !== true) throw new Error('LOCATION_UNAVAILABLE');
@@ -108,13 +112,44 @@ export const getCurrentLocation = async ({ allowTimeoutWithoutPosition = false }
                 reject(deadline);
             }, POSITION_TIMEOUT_MS);
         });
+        // Reusar una posición reciente y precisa de la cache del sistema.
+        if (typeof Location.getLastKnownPositionAsync === 'function') {
+            log('cache: consultando', 'maxAge=' + CACHED_POSITION_MAX_AGE_MS + 'ms accuracy<=' + CACHED_POSITION_REQUIRED_ACCURACY_M + 'm');
+            const cacheStartedAt = Date.now();
+            try {
+                const cached = await Promise.race([
+                    Promise.resolve(Location.getLastKnownPositionAsync({
+                        maxAge: CACHED_POSITION_MAX_AGE_MS,
+                        requiredAccuracy: CACHED_POSITION_REQUIRED_ACCURACY_M,
+                    })).then(result => {
+                        log('cache: respuesta', 'en ' + (Date.now() - cacheStartedAt) + 'ms accuracy=' + (result?.coords?.accuracy ?? 'n/a'));
+                        return result;
+                    }),
+                    timeout,
+                ]);
+                const cachedCoords = cached?.coords;
+                if (cachedCoords && Number.isFinite(cachedCoords.latitude) && Number.isFinite(cachedCoords.longitude)) {
+                    log('posicion: recibida de cache', 'accuracy=' + cachedCoords.accuracy);
+                    return {
+                        latitude: cachedCoords.latitude,
+                        longitude: cachedCoords.longitude,
+                        accuracy: cachedCoords.accuracy,
+                        device_type,
+                    };
+                }
+            } catch (cacheError) {
+                if (cacheError === deadline) throw cacheError;
+                log('cache: fallida', cacheError?.message ?? String(cacheError));
+            }
+        }
+
         log('posicion: solicitando', 'timeout=' + POSITION_TIMEOUT_MS + 'ms accuracy=Balanced');
         const nativeRequestStartedAt = Date.now();
         const position = await Promise.race([
-            Location.getCurrentPositionAsync({
+            Promise.resolve(Location.getCurrentPositionAsync({
                 accuracy: Location.Accuracy.Balanced,
                 mayShowUserSettingsDialog: false,
-            }).then(
+            })).then(
                 result => {
                     log('posicion: tarea nativa resuelta', 'en ' + (Date.now() - nativeRequestStartedAt) + 'ms');
                     return result;
