@@ -170,6 +170,8 @@ async function dashboard({ seed = 2, readFails = false, useSdk = false, initialA
     let online = false;
     let conflict = false;
     let staleReads = false;
+    let nextRows = null;
+    let previousOnly = false;
     let rpcOutcomes = [];
     const events = [];
     let nextRpcGate = null;
@@ -194,6 +196,20 @@ async function dashboard({ seed = 2, readFails = false, useSdk = false, initialA
             if (gate) { gate.started = true; await gate.promise; }
             return { data: { user: { id: owner } }, error: null };
         } },
+        from() {
+            let prior = false;
+            const query = {
+                select() { return this; }, eq() { return this; }, gte() { return this; },
+                lt() { prior = true; return this; }, order() { return this; }, limit() { return this; },
+                abortSignal() { return this; },
+                then(resolve) {
+                    reads += 1;
+                    const data = rowsByUser.get(currentUser) || [];
+                    return Promise.resolve({ data: previousOnly ? (prior ? data.slice(-1) : []) : (prior ? [] : [...data]), error: null }).then(resolve);
+                },
+            };
+            return query;
+        },
         rpc(name, params) {
             return rpcBuilder(async signal => {
                 const owner = currentUser;
@@ -292,7 +308,7 @@ async function dashboard({ seed = 2, readFails = false, useSdk = false, initialA
             '../components/CustomAlert': 'CustomAlert',
             '../context/AuthContext': { useAuth: () => ({ user: { id: currentUser }, profile: {}, signOut() {} }) },
             '../config/supabase': { supabase: client },
-            '../utils/helpers': { formatDate: () => 'fecha', formatTime: () => 'hora', isToday: () => true },
+            '../utils/helpers': { formatDate: () => 'fecha', formatTime: () => 'hora', isToday: () => !previousOnly },
             '../utils/notifications': {
                 registerForPushNotificationsAsync: async () => {},
                 scheduleClockOutReminder() { reminders += 1; },
@@ -307,12 +323,13 @@ async function dashboard({ seed = 2, readFails = false, useSdk = false, initialA
                 async loadDashboardEntries() {
                     reads += 1;
                     events.push(`read:${currentUser}`);
-                    const snapshot = staleReads ? [] : [...(rowsByUser.get(currentUser) || [])];
+                    const snapshot = nextRows || (staleReads ? [] : [...(rowsByUser.get(currentUser) || [])]);
+                    nextRows = null;
                     const gate = nextReadGate;
                     nextReadGate = null;
                     if (gate) await gate.promise;
                     if (readFails) throw new Error('read offline');
-                    return { today: snapshot, previous: [] };
+                    return previousOnly ? { today: [], previous: snapshot.slice(-1) } : { today: snapshot, previous: [] };
                 },
                 async submitOnlinePunch() { throw new Error('unexpected online punch'); },
             },
@@ -323,7 +340,7 @@ async function dashboard({ seed = 2, readFails = false, useSdk = false, initialA
         const exports = {};
         const context = vm.createContext({
             exports, module: { exports }, React: renderer.React,
-            console: { error: (...args) => errors.push(args) }, Date, AbortController,
+            console: { log() {}, error: (...args) => errors.push(args) }, Date, AbortController,
             setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
             require(name) {
                 if (Object.hasOwn(modules, name)) return modules[name];
@@ -348,6 +365,8 @@ async function dashboard({ seed = 2, readFails = false, useSdk = false, initialA
         setRpcOutcomes(value) { rpcOutcomes = value; },
         setReadFails(value) { readFails = value; },
         setStaleReads(value) { staleReads = value; },
+        setNextRows(value) { nextRows = value; },
+        setPreviousOnly(value) { previousOnly = value; },
         blockNextRpc({ ignoreAbort = false } = {}) { nextRpcGate = { ...deferred(), ignoreAbort }; return nextRpcGate; },
         blockNextAuth() { nextAuthGate = deferred(); return nextAuthGate; },
         blockNextSession() { nextSessionGate = deferred(); return nextSessionGate; },
@@ -1240,6 +1259,195 @@ test('a background manual retry with an unknown result keeps the same FIFO head'
     assert.deepEqual(app.calls.map(call => call.params.p_request_id), [ID1]);
     assert.deepEqual((await app.queue.read(USER)).pending.map(item => item.event.request_id), [ID1, ID2]);
     assert.equal(app.timers.size, 0);
+});
+
+test('backdated latest confirmed row recovers on retry without resending', async t => {
+    const app = await dashboard({ seed: 2 });
+    t.after(() => app.unmount());
+    app.goOnline();
+    app.button('REINTENTAR SINCRONIZACIÓN').props.onPress();
+    await app.renderer.flush();
+    const calls = app.calls.length;
+    const original = app.rows[1].timestamp;
+    const corrected = new Date(Date.parse(original) - 30000).toISOString();
+    app.rows[1].timestamp = corrected;
+    app.setReadFails(true);
+    app.fireRealtime();
+    await app.renderer.flush();
+    assert.ok(app.button('REINTENTAR CARGA'));
+    app.setReadFails(false);
+    app.button('REINTENTAR CARGA').props.onPress();
+    await app.renderer.flush();
+    const state = await app.queue.read(USER);
+    assert.equal(state.snapshot.latest.timestamp, corrected);
+    assert.equal(state.confirmed.at(-1).timestamp, original);
+    app.fireRealtime();
+    await app.renderer.flush();
+    assert.equal((await app.queue.read(USER)).snapshot.latest.timestamp, corrected);
+    assert.equal(app.calls.length, calls);
+    assert.equal(app.button('FICHAR ENTRADA').props.disabled, false);
+    assert.equal(app.button('FICHAR SALIDA').props.disabled, true);
+});
+
+test('backdated latest legacy row recovers after remount from persisted snapshot', async t => {
+    const app = await dashboard({ seed: 0 });
+    t.after(() => app.unmount());
+    const now = Date.now();
+    app.rows.push({ id: 'legacy-in', request_id: null, entry_type: 'entrada', timestamp: new Date(now - 120000).toISOString() });
+    app.rows.push({ id: 'legacy-out', request_id: null, entry_type: 'salida', timestamp: new Date(now - 60000).toISOString() });
+    app.fireRealtime();
+    await app.renderer.flush();
+    app.unmount();
+    app.rows[1].timestamp = new Date(now - 90000).toISOString();
+    app.setReadFails(true);
+    await app.mount();
+    assert.ok(app.button('REINTENTAR CARGA'));
+    app.setReadFails(false);
+    app.button('REINTENTAR CARGA').props.onPress();
+    await app.renderer.flush();
+    assert.equal((await app.queue.read(USER)).snapshot.latest.timestamp, app.rows[1].timestamp);
+    assert.equal(app.calls.length, 0);
+    assert.equal(app.button('FICHAR ENTRADA').props.disabled, false);
+    assert.equal(app.button('FICHAR SALIDA').props.disabled, true);
+});
+
+test('backdated latest prior-day fallback with null request ID recovers on remount', async t => {
+    const app = await dashboard({ seed: 0 });
+    t.after(() => app.unmount());
+    app.setPreviousOnly(true);
+    app.rows.push({ id: 'legacy-exit', request_id: null, entry_type: 'salida', timestamp: new Date(Date.now() - 60000).toISOString() });
+    app.fireRealtime();
+    await app.renderer.flush();
+    app.unmount();
+    app.rows[0].timestamp = new Date(Date.now() - 90000).toISOString();
+    await app.mount();
+    assert.equal((await app.queue.read(USER)).snapshot.latest.timestamp, app.rows[0].timestamp);
+    assert.equal(app.button('FICHAR ENTRADA').props.disabled, false);
+    assert.equal(app.button('FICHAR SALIDA').props.disabled, true);
+    assert.equal(app.calls.length, 0);
+});
+
+test('same-ID stale rollback cannot displace a forward edit', async t => {
+    const app = await dashboard({ seed: 0 });
+    t.after(() => app.unmount());
+    app.rows.push({ id: 'exit', request_id: null, entry_type: 'salida', timestamp: '2026-01-01T18:00:00Z' });
+    app.fireRealtime(); await app.renderer.flush();
+    app.rows[0].timestamp = '2026-01-01T18:10:00Z';
+    app.fireRealtime(); await app.renderer.flush();
+    const before = await app.queue.read(USER);
+    const calls = app.calls.length, reads = app.reads;
+    app.setNextRows([{ ...app.rows[0], timestamp: '2026-01-01T18:00:00Z' }]);
+    app.fireRealtime(); await app.renderer.flush();
+    assert.deepEqual(await app.queue.read(USER), before);
+    assert.equal(app.button('REINTENTAR CARGA'), null);
+    assert.equal(app.button('FICHAR ENTRADA').props.disabled, false);
+    assert.equal(app.calls.length, calls);
+    assert.equal(app.reads - reads, 2);
+});
+
+test('latest exit may move later and back before a new entry, then be edited as an older exit', async t => {
+    const app = await dashboard({ seed: 0 });
+    t.after(() => app.unmount());
+    app.rows.push({ id: 'initial', request_id: null, entry_type: 'entrada', timestamp: '2026-01-01T08:00:00Z' });
+    app.fireRealtime();
+    await app.renderer.flush();
+    app.goOnline();
+    assert.equal((await app.queue.capture(USER, { type: 'salida', location, timestamp: '2026-01-01T10:00:00Z', requestId: ID1 })).status, 'confirmed');
+    app.fireRealtime();
+    await app.renderer.flush();
+    app.rows[1].timestamp = '2026-01-01T10:30:00Z';
+    app.fireRealtime();
+    await app.renderer.flush();
+    assert.equal((await app.queue.read(USER)).snapshot.latest.timestamp, '2026-01-01T10:30:00Z');
+    app.rows[1].timestamp = '2026-01-01T10:00:00Z';
+    app.fireRealtime();
+    await app.renderer.flush();
+    assert.equal(app.button('REINTENTAR CARGA'), null);
+    assert.equal((await app.queue.read(USER)).snapshot.latest.timestamp, '2026-01-01T10:00:00Z');
+    assert.equal(app.button('FICHAR ENTRADA').props.disabled, false);
+    assert.equal(app.button('FICHAR SALIDA').props.disabled, true);
+    assert.deepEqual(app.calls.map(call => call.params.p_request_id), [ID1]);
+    assert.deepEqual((await app.queue.read(USER)).pending, []);
+    app.rows.push({ id: 'later', request_id: null, entry_type: 'entrada', timestamp: '2026-01-01T11:00:00Z' });
+    app.fireRealtime();
+    await app.renderer.flush();
+    app.rows[1].timestamp = '2026-01-01T09:00:00Z';
+    app.fireRealtime();
+    await app.renderer.flush();
+    assert.equal(app.button('REINTENTAR CARGA'), null);
+    assert.equal((await app.queue.read(USER)).snapshot.latest.timestamp, '2026-01-01T11:00:00Z');
+    assert.equal(app.button('FICHAR ENTRADA').props.disabled, true);
+    assert.equal(app.button('FICHAR SALIDA').props.disabled, false);
+});
+
+test('rotated prior-only view retains a corrected acknowledged exit across remount', async t => {
+    const app = await dashboard({ seed: 0 });
+    t.after(() => app.unmount());
+    const day = '2026-01-01T';
+    app.rows.push({ id: 'initial', request_id: null, entry_type: 'entrada', timestamp: `${day}16:00:00Z` });
+    app.fireRealtime();
+    await app.renderer.flush();
+    app.goOnline();
+    assert.equal((await app.queue.capture(USER, { type: 'salida', location, timestamp: `${day}18:00:00Z`, requestId: ID1 })).status, 'confirmed');
+    app.fireRealtime();
+    await app.renderer.flush();
+    app.rows[1].timestamp = `${day}17:00:00Z`;
+    app.fireRealtime();
+    await app.renderer.flush();
+    assert.equal((await app.queue.read(USER)).snapshot.latest.timestamp, `${day}17:00:00Z`);
+    app.rows.push({ id: 'later-entry', request_id: null, entry_type: 'entrada', timestamp: `${day}19:00:00Z` });
+    app.fireRealtime();
+    await app.renderer.flush();
+    app.rows[2].timestamp = `${day}17:30:00Z`;
+    app.fireRealtime();
+    await app.renderer.flush();
+    assert.equal((await app.queue.read(USER)).snapshot.latest.timestamp, `${day}17:30:00Z`);
+    app.setPreviousOnly(true);
+    app.fireRealtime();
+    await app.renderer.flush();
+    assert.equal(app.button('REINTENTAR CARGA'), null);
+    app.unmount();
+    await app.mount();
+    assert.equal(app.button('REENTENTAR CARGA'), null);
+    assert.equal((await app.queue.read(USER)).snapshot.latest.timestamp, `${day}17:30:00Z`);
+    assert.equal(find(app.renderer.tree, node => node.type === 'CustomAlert').props.visible, true);
+    assert.equal(find(app.renderer.tree, node => node.type === 'CustomAlert').props.title, '📍 Fichaje Olvidado');
+});
+
+test('rotated corrected receipt does not block the valid next offline exit', async t => {
+    const app = await dashboard({ seed: 0 });
+    t.after(() => app.unmount());
+    app.rows.push({ id: 'prior-entry', request_id: null, entry_type: 'entrada', timestamp: '2026-01-01T23:00:00Z' });
+    app.fireRealtime();
+    await app.renderer.flush();
+    app.goOnline();
+    assert.equal((await app.queue.capture(USER, { type: 'salida', location, timestamp: '2026-01-02T00:10:00Z', requestId: ID1 })).status, 'confirmed');
+    app.fireRealtime();
+    await app.renderer.flush();
+    app.rows[1].timestamp = '2026-01-01T23:55:00Z';
+    app.setPreviousOnly(true);
+    app.fireRealtime();
+    await app.renderer.flush();
+    assert.equal((await app.queue.read(USER)).snapshot.latest.timestamp, '2026-01-01T23:55:00Z');
+    app.rows.splice(0, 2);
+    app.setPreviousOnly(false);
+    assert.equal((await app.queue.capture(USER, { type: 'entrada', location, timestamp: '2026-01-02T00:20:00Z', requestId: ID2 })).status, 'confirmed');
+    app.fireRealtime();
+    await app.renderer.flush();
+    app.rows[0].timestamp = '2026-01-02T00:05:00Z';
+    app.fireRealtime();
+    await app.renderer.flush();
+    assert.equal((await app.queue.read(USER)).snapshot.latest.timestamp, '2026-01-02T00:05:00Z');
+    app.goOffline();
+    const requestId = '33333333-3333-4333-8333-333333333333';
+    const result = await app.queue.capture(USER, { type: 'salida', location, timestamp: '2026-01-02T00:06:00Z', requestId });
+    assert.equal(result.status, 'pending');
+    const state = await app.queue.read(USER);
+    assert.equal(state.pending[0].event.request_id, requestId);
+    assert.equal(state.pending[0].event.timestamp, '2026-01-02T00:06:00Z');
+    assert.equal(state.pending[0].event.entry_type, 'salida');
+    assert.equal(state.pending[0].event.latitude, location.latitude);
+    assert.equal(state.pending[0].event.longitude, location.longitude);
 });
 
 test('a stale shorter dashboard read cannot reopen a verified closed turn or update reminders', async t => {

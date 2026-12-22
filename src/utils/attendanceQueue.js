@@ -1,4 +1,6 @@
-import { createAttendanceOutbox } from './attendanceOutbox.js';
+import { createAttendanceOutbox, effectiveConfirmedRow, sameAttendanceRow } from './attendanceOutbox.js';
+import { loadDashboardEntries, NETWORK_TIMEOUT_MS } from './attendanceRequest.js';
+export { effectiveConfirmedRow, sameAttendanceRow } from './attendanceOutbox.js';
 import { syncPendingPunch } from './attendanceRpc.js';
 
 /**
@@ -42,6 +44,15 @@ const randomUuid = () => {
 };
 
 const asNumber = value => (typeof value === 'number' && Number.isFinite(value) ? value : null);
+
+const checkedAuth = async supabase => {
+    let timer;
+    try {
+        return await Promise.race([supabase.auth.getUser(), new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('TIMEOUT')), NETWORK_TIMEOUT_MS);
+        })]);
+    } finally { clearTimeout(timer); }
+};
 
 const timeOf = value => {
     const time = Date.parse(value);
@@ -101,7 +112,7 @@ export const createAttendanceQueue = ({ storage, supabase, project = ATTENDANCE_
 
     const read = userId => outbox.read(userId);
 
-    const applySnapshot = async (userId, snapshot) => {
+    const applySnapshot = async (userId, snapshot, isCurrent) => {
         if (!snapshot || !Array.isArray(snapshot.entries)) return false;
         const entries = [];
         for (const raw of snapshot.entries) {
@@ -114,17 +125,48 @@ export const createAttendanceQueue = ({ storage, supabase, project = ATTENDANCE_
         if (rawLatest !== null && !latest) return false;
 
         const incoming = latest ? timeOf(latest.timestamp) : null;
-        const previousRow = (await outbox.read(userId)).snapshot?.latest;
+        const state = await outbox.read(userId);
+        const previousRow = state.snapshot?.latest;
+        const knownRows = [...(state.snapshot?.entries || []),
+            ...state.confirmed.map(receipt => effectiveConfirmedRow(state.snapshot, receipt))];
+        // A superseded version can be later, or differ below JS millisecond precision.
+        let verify = entries.some(row => knownRows.some(known =>
+            sameAttendanceRow(known, row) && known.timestamp !== row.timestamp));
         const previous = previousRow ? timeOf(previousRow.timestamp) : null;
-        if (previous !== null && (incoming === null || incoming < previous)) return false;
-
+        if (previous !== null && (incoming === null || incoming < previous)) {
+            // An older view is safe only when it still contains the exact prior
+            // latest row, with its edited time covered by the incoming latest.
+            const credibleLatest = incoming !== null && entries.some(row =>
+                sameAttendanceRow(latest, row) && timeOf(row.timestamp) === incoming) &&
+                entries.every(row => timeOf(row.timestamp) <= incoming);
+            const corrected = credibleLatest && entries.find(row =>
+                sameAttendanceRow(previousRow, row) && timeOf(row.timestamp) !== previous &&
+                timeOf(row.timestamp) <= incoming);
+            if (!corrected) return false;
+            verify = true;
+        }
+        if (verify) {
+            try {
+                const auth = await checkedAuth(supabase);
+                if (auth.error || auth.data?.user?.id !== userId || !isCurrent()) return false;
+                const fresh = await loadDashboardEntries(supabase);
+                const currentAuth = await checkedAuth(supabase);
+                if (currentAuth.error || currentAuth.data?.user?.id !== userId) return false;
+                const confirmed = buildSnapshot([...fresh.previous, ...fresh.today]);
+                const canonical = value => JSON.stringify(value && {
+                    latest: value.latest, entries: value.entries.map(row => JSON.stringify(row)).sort(),
+                });
+                if (!isCurrent() || canonical(confirmed) !== canonical({ entries, latest })) return false;
+            } catch (_) { return false; }
+        }
+        if (!isCurrent()) return false;
         await outbox.replaceSnapshot(userId, { entries, latest });
         return true;
     };
 
     // Serialize within this queue and across instances for the same account.
-    const refresh = (userId, snapshot) => {
-        const run = refreshChain.then(() => serializeSnapshot(project, userId, () => applySnapshot(userId, snapshot)));
+    const refresh = (userId, snapshot, { isCurrent = () => true } = {}) => {
+        const run = refreshChain.then(() => serializeSnapshot(project, userId, () => applySnapshot(userId, snapshot, isCurrent)));
         refreshChain = run.then(() => undefined, () => undefined);
         return run;
     };
