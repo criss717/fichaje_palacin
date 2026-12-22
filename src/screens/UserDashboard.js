@@ -260,7 +260,7 @@ const UserDashboard = () => {
             if (signedInId) {
                 try {
                     const snapshot = buildSnapshot([...(prevData || []), ...(todayData || [])]);
-                    const applied = snapshot && await getQueue().refresh(signedInId, snapshot);
+                    const applied = snapshot && await getQueue().refresh(signedInId, snapshot, { isCurrent: isCurrentLoad });
                     if (!isCurrentLoad()) return false;
                     if (!applied) {
                         if (!verifiedViewRef.current) setEntriesError(true);

@@ -170,6 +170,7 @@ async function dashboard({ seed = 2, readFails = false, useSdk = false, initialA
     let online = false;
     let conflict = false;
     let staleReads = false;
+    let nextRows = null;
     let previousOnly = false;
     let rpcOutcomes = [];
     const events = [];
@@ -195,6 +196,20 @@ async function dashboard({ seed = 2, readFails = false, useSdk = false, initialA
             if (gate) { gate.started = true; await gate.promise; }
             return { data: { user: { id: owner } }, error: null };
         } },
+        from() {
+            let prior = false;
+            const query = {
+                select() { return this; }, eq() { return this; }, gte() { return this; },
+                lt() { prior = true; return this; }, order() { return this; }, limit() { return this; },
+                abortSignal() { return this; },
+                then(resolve) {
+                    reads += 1;
+                    const data = rowsByUser.get(currentUser) || [];
+                    return Promise.resolve({ data: previousOnly ? (prior ? data.slice(-1) : []) : (prior ? [] : [...data]), error: null }).then(resolve);
+                },
+            };
+            return query;
+        },
         rpc(name, params) {
             return rpcBuilder(async signal => {
                 const owner = currentUser;
@@ -308,7 +323,8 @@ async function dashboard({ seed = 2, readFails = false, useSdk = false, initialA
                 async loadDashboardEntries() {
                     reads += 1;
                     events.push(`read:${currentUser}`);
-                    const snapshot = staleReads ? [] : [...(rowsByUser.get(currentUser) || [])];
+                    const snapshot = nextRows || (staleReads ? [] : [...(rowsByUser.get(currentUser) || [])]);
+                    nextRows = null;
                     const gate = nextReadGate;
                     nextReadGate = null;
                     if (gate) await gate.promise;
@@ -349,6 +365,7 @@ async function dashboard({ seed = 2, readFails = false, useSdk = false, initialA
         setRpcOutcomes(value) { rpcOutcomes = value; },
         setReadFails(value) { readFails = value; },
         setStaleReads(value) { staleReads = value; },
+        setNextRows(value) { nextRows = value; },
         setPreviousOnly(value) { previousOnly = value; },
         blockNextRpc({ ignoreAbort = false } = {}) { nextRpcGate = { ...deferred(), ignoreAbort }; return nextRpcGate; },
         blockNextAuth() { nextAuthGate = deferred(); return nextAuthGate; },
@@ -1308,6 +1325,24 @@ test('backdated latest prior-day fallback with null request ID recovers on remou
     assert.equal(app.button('FICHAR ENTRADA').props.disabled, false);
     assert.equal(app.button('FICHAR SALIDA').props.disabled, true);
     assert.equal(app.calls.length, 0);
+});
+
+test('same-ID stale rollback cannot displace a forward edit', async t => {
+    const app = await dashboard({ seed: 0 });
+    t.after(() => app.unmount());
+    app.rows.push({ id: 'exit', request_id: null, entry_type: 'salida', timestamp: '2026-01-01T18:00:00Z' });
+    app.fireRealtime(); await app.renderer.flush();
+    app.rows[0].timestamp = '2026-01-01T18:10:00Z';
+    app.fireRealtime(); await app.renderer.flush();
+    const before = await app.queue.read(USER);
+    const calls = app.calls.length, reads = app.reads;
+    app.setNextRows([{ ...app.rows[0], timestamp: '2026-01-01T18:00:00Z' }]);
+    app.fireRealtime(); await app.renderer.flush();
+    assert.deepEqual(await app.queue.read(USER), before);
+    assert.equal(app.button('REINTENTAR CARGA'), null);
+    assert.equal(app.button('FICHAR ENTRADA').props.disabled, false);
+    assert.equal(app.calls.length, calls);
+    assert.equal(app.reads - reads, 2);
 });
 
 test('latest exit may move later and back before a new entry, then be edited as an older exit', async t => {

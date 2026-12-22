@@ -40,7 +40,20 @@ const rpcBuilder = execute => ({
 const setup = async ({ rpc = registered(), snapshot = emptySnapshot() } = {}) => {
   const { createAttendanceQueue } = await load();
   const calls = [];
+  let serverRows = [], readGate = null, readCount = 0;
   const supabase = {
+    setRows(rows) { serverRows = rows; },
+    gateReads(gate) { readGate = gate; },
+    get readCount() { return readCount; },
+    from() {
+      const query = { select() { return this; }, eq() { return this; }, gte() { return this; },
+        lt() { return this; }, order() { return this; }, limit() { return this; }, abortSignal() { return this; },
+        then(resolve, reject) { readCount++; return Promise.resolve().then(async () => {
+          if (readGate) await readGate();
+          return { data: serverRows, error: null };
+        }).then(resolve, reject); } };
+      return query;
+    },
     auth: { async getUser() { return { data: { user: { id: USER } }, error: null }; } },
     rpc(name, params) {
       return rpcBuilder(() => {
@@ -262,24 +275,66 @@ test('repeating a verified empty snapshot remains a successful refresh', async (
   assert.equal((await queue.read(USER)).snapshot.latest, null);
 });
 
+test('stale same-ID regression is rejected without independent corroboration', async t => {
+  const original = row(SERVER, 'salida', T1);
+  const newer = { ...original, timestamp: T2 };
+  const precise = { ...newer, timestamp: T2.replace('Z', '900Z') };
+  for (const [label, entries, stale] of [
+    ['ordinary rollback', [newer], original],
+    ['sub-millisecond rollback', [precise], { ...precise, timestamp: T2.replace('Z', '100Z') }],
+    ['superseded forward copy', [original, row(ID2, 'entrada', '2026-01-01T14:00:00Z')], newer],
+  ]) await t.test(label, async () => {
+    const snapshot = { entries, latest: entries.at(-1) };
+    const { queue, supabase } = await setup({ snapshot });
+    supabase.setRows(entries);
+    assert.equal(await queue.refresh(USER, { entries: [stale], latest: stale }), false);
+    assert.deepEqual((await queue.read(USER)).snapshot, snapshot);
+  });
+});
+
+test('unstored confirmed receipt requires fresh matching evidence and a current generation', async () => {
+  const { queue, supabase } = await setup();
+  assert.equal((await queue.capture(USER, { type: 'entrada', location, timestamp: T2, requestId: ID1 })).status, 'confirmed');
+  const receipt = (await queue.read(USER)).confirmed[0];
+  const corrected = { ...receipt, timestamp: T1 };
+  supabase.setRows([receipt]);
+  assert.equal(await queue.refresh(USER, { entries: [corrected], latest: corrected }), false);
+  assert.equal((await queue.read(USER)).snapshot.latest, null);
+  supabase.setRows([corrected]);
+  let release, entered, current = true;
+  const waiting = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  supabase.gateReads(async () => { entered(); await waiting; });
+  const attempt = queue.refresh(USER, { entries: [corrected], latest: corrected }, { isCurrent: () => current });
+  await started; current = false; release();
+  assert.equal(await attempt, false);
+  assert.equal((await queue.read(USER)).snapshot.latest, null);
+  supabase.gateReads(null);
+  const reads = supabase.readCount;
+  assert.equal(await queue.refresh(USER, { entries: [corrected], latest: corrected }), true);
+  assert.equal(supabase.readCount - reads, 1);
+});
+
 test('backdated latest snapshot requires the same stable identity and type', async () => {
   const latest = row(SERVER, 'salida', T2);
-  const { queue } = await setup({ snapshot: { entries: [latest], latest } });
+  const { queue, supabase } = await setup({ snapshot: { entries: [latest], latest } });
   for (const candidate of [row(ID1, 'salida', T1), row(SERVER, 'entrada', T1),
     { ...row(SERVER, 'salida', T1), request_id: ID1 }]) {
     assert.equal(await queue.refresh(USER, { entries: [candidate], latest: candidate }), false);
   }
   const corrected = row(SERVER, 'salida', T1);
   assert.equal(await queue.refresh(USER, { entries: [corrected], latest: row(ID2, 'entrada', T1) }), false);
+  supabase.setRows([corrected]);
   assert.equal(await queue.refresh(USER, { entries: [corrected], latest: corrected }), true);
   assert.equal((await queue.read(USER)).snapshot.latest.timestamp, T1);
 });
 
 test('retained correction anchors never establish incoming freshness', async () => {
-  const { queue } = await setup();
+  const { queue, supabase } = await setup();
   assert.equal((await queue.capture(USER, { type: 'entrada', location, timestamp: T1, requestId: ID1 })).status, 'confirmed');
   const receipt = (await queue.read(USER)).confirmed[0];
   const corrected = { ...receipt, timestamp: '2026-01-01T09:00:00.000Z' };
+  supabase.setRows([corrected]);
   assert.equal(await queue.refresh(USER, { entries: [corrected], latest: corrected }), true);
   const later = row(ID2, 'salida', '2026-01-01T09:30:00.000Z');
   assert.equal(await queue.refresh(USER, { entries: [later], latest: later }), true);
