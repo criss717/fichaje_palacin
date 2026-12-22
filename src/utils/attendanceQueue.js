@@ -1,4 +1,5 @@
-import { createAttendanceOutbox } from './attendanceOutbox.js';
+import { createAttendanceOutbox, sameAttendanceRow } from './attendanceOutbox.js';
+export { effectiveConfirmedRow, sameAttendanceRow } from './attendanceOutbox.js';
 import { syncPendingPunch } from './attendanceRpc.js';
 
 /**
@@ -116,7 +117,17 @@ export const createAttendanceQueue = ({ storage, supabase, project = ATTENDANCE_
         const incoming = latest ? timeOf(latest.timestamp) : null;
         const previousRow = (await outbox.read(userId)).snapshot?.latest;
         const previous = previousRow ? timeOf(previousRow.timestamp) : null;
-        if (previous !== null && (incoming === null || incoming < previous)) return false;
+        if (previous !== null && (incoming === null || incoming < previous)) {
+            // An older view is safe only when it still contains the exact prior
+            // latest row, with its edited time covered by the incoming latest.
+            const credibleLatest = incoming !== null && entries.some(row =>
+                sameAttendanceRow(latest, row) && timeOf(row.timestamp) === incoming) &&
+                entries.every(row => timeOf(row.timestamp) <= incoming);
+            const corrected = credibleLatest && entries.find(row =>
+                sameAttendanceRow(previousRow, row) && timeOf(row.timestamp) !== previous &&
+                timeOf(row.timestamp) <= incoming);
+            if (!corrected) return false;
+        }
 
         await outbox.replaceSnapshot(userId, { entries, latest });
         return true;

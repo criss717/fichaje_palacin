@@ -262,6 +262,32 @@ test('repeating a verified empty snapshot remains a successful refresh', async (
   assert.equal((await queue.read(USER)).snapshot.latest, null);
 });
 
+test('backdated latest snapshot requires the same stable identity and type', async () => {
+  const latest = row(SERVER, 'salida', T2);
+  const { queue } = await setup({ snapshot: { entries: [latest], latest } });
+  for (const candidate of [row(ID1, 'salida', T1), row(SERVER, 'entrada', T1),
+    { ...row(SERVER, 'salida', T1), request_id: ID1 }]) {
+    assert.equal(await queue.refresh(USER, { entries: [candidate], latest: candidate }), false);
+  }
+  const corrected = row(SERVER, 'salida', T1);
+  assert.equal(await queue.refresh(USER, { entries: [corrected], latest: row(ID2, 'entrada', T1) }), false);
+  assert.equal(await queue.refresh(USER, { entries: [corrected], latest: corrected }), true);
+  assert.equal((await queue.read(USER)).snapshot.latest.timestamp, T1);
+});
+
+test('retained correction anchors never establish incoming freshness', async () => {
+  const { queue } = await setup();
+  assert.equal((await queue.capture(USER, { type: 'entrada', location, timestamp: T1, requestId: ID1 })).status, 'confirmed');
+  const receipt = (await queue.read(USER)).confirmed[0];
+  const corrected = { ...receipt, timestamp: '2026-01-01T09:00:00.000Z' };
+  assert.equal(await queue.refresh(USER, { entries: [corrected], latest: corrected }), true);
+  const later = row(ID2, 'salida', '2026-01-01T09:30:00.000Z');
+  assert.equal(await queue.refresh(USER, { entries: [later], latest: later }), true);
+  assert.equal((await queue.read(USER)).snapshot.entries.length, 2);
+  assert.equal(await queue.refresh(USER, { entries: [corrected], latest: corrected }), false);
+  assert.equal((await queue.read(USER)).snapshot.latest.id, ID2);
+});
+
 test('a newer snapshot is applied and an older one is ignored', async () => {
   const { queue } = await setup({ snapshot: emptySnapshot() });
   const newer = { entries: [row(SERVER, 'entrada', T2)], latest: row(SERVER, 'entrada', T2) };

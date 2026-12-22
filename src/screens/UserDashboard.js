@@ -8,7 +8,7 @@ import { registerForPushNotificationsAsync, scheduleClockOutReminder, cancelAllN
 import { getCurrentLocation, getLocationErrorMessage } from '../utils/location';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { loadDashboardEntries, submitOnlinePunch } from '../utils/attendanceRequest';
-import { buildSnapshot, createAttendanceQueue } from '../utils/attendanceQueue';
+import { buildSnapshot, createAttendanceQueue, effectiveConfirmedRow, sameAttendanceRow } from '../utils/attendanceQueue';
 import { createAttendanceRetry, isAttendanceWorkBusy, tryAcquireAttendanceWork } from '../utils/attendanceRetry';
 import CustomAlert from '../components/CustomAlert';
 
@@ -198,10 +198,15 @@ const UserDashboard = () => {
             const localState = signedInId ? await getQueue().read(signedInId) : null;
             if (!isCurrentLoad()) return false;
             // El último confirmado también sobrevive a un remontaje o cambio de cuenta.
-            const newestLocal = (localState?.confirmed || []).reduce((latest, row) =>
+            const receipts = localState?.confirmed || [];
+            const effectiveReceipts = receipts.map(row => effectiveConfirmedRow(localState.snapshot, row));
+            const newestLocal = effectiveReceipts.reduce((latest, row) =>
                 !latest || Date.parse(row.timestamp) > Date.parse(latest.timestamp) ? row : latest, null);
-            const expected = newestLocal && (!expectedRef || Date.parse(newestLocal.timestamp) > Date.parse(expectedRef.timestamp))
-                ? newestLocal : expectedRef;
+            const refReceipt = receipts.find(row => typeof expectedRef?.request_id === 'string' &&
+                row.request_id.toLowerCase() === expectedRef.request_id.toLowerCase());
+            const effectiveRef = refReceipt ? effectiveConfirmedRow(localState.snapshot, refReceipt) : expectedRef;
+            const expected = newestLocal && (!effectiveRef || Date.parse(newestLocal.timestamp) > Date.parse(effectiveRef.timestamp))
+                ? newestLocal : effectiveRef;
 
             // No habilitar un segundo fichaje si una lectura aún no refleja lo confirmado.
             if (expected) {
@@ -213,7 +218,14 @@ const UserDashboard = () => {
                 }, -Infinity);
                 const represented = rows.some(row => typeof row.request_id === 'string' &&
                     row.request_id.toLowerCase() === expected.request_id.toLowerCase());
-                if (latestTime < expectedTime || (latestTime === expectedTime && !represented)) {
+                // Keep the receipt immutable for replay, but let a validated
+                // view of that same server row account for an edited timestamp.
+                const receipt = (localState?.confirmed || []).find(row =>
+                    typeof expected.request_id === 'string' &&
+                    row.request_id.toLowerCase() === expected.request_id.toLowerCase());
+                const corrected = receipt && rows.some(row => sameAttendanceRow(receipt, row) &&
+                    Number.isFinite(Date.parse(row.timestamp)) && Date.parse(row.timestamp) !== expectedTime);
+                if ((latestTime < expectedTime && !corrected) || (latestTime === expectedTime && !represented)) {
                     throw new Error('La lectura todavía no refleja el fichaje confirmado.');
                 }
             }

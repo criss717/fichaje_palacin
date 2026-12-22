@@ -405,6 +405,50 @@ test('an uncertain write is still surfaced, and retry recovers an already commit
   assert.deepEqual(recovered.confirmed, [row(101, 'entrada', '2026-01-01T10:00:00.000Z', ids[0])]);
 });
 
+test('corrected acknowledged overlay preserves original replay and uses the corrected instant', async () => {
+  const { outbox, storage } = await verifiedOutbox();
+  const original = event();
+  await outbox.enqueue('user-a', original);
+  await outbox.acknowledge('user-a', ids[0], 'server-1');
+  const corrected = row('server-1', 'entrada', '2026-01-01T09:00:00Z', ids[0]);
+  await outbox.replaceSnapshot('user-a', { entries: [corrected], latest: corrected });
+  const writes = storage.writes;
+  await outbox.enqueue('user-a', original);
+  assert.equal(storage.writes, writes);
+  await assert.rejects(outbox.enqueue('user-a', { ...original, timestamp: corrected.timestamp }), /request|payload/i);
+  assert.equal((await outbox.read('user-a')).confirmed[0].timestamp, original.timestamp);
+  await outbox.enqueue('user-a', event(ids[1], 'salida', '2026-01-01T09:30:00Z'));
+  assert.equal((await outbox.read('user-a')).pending.length, 1);
+});
+
+test('rotation retains only covered corrected receipt anchors without changing replay', async () => {
+  const { outbox, storage } = await verifiedOutbox();
+  const original = event();
+  await outbox.enqueue('user-a', original);
+  await outbox.acknowledge('user-a', ids[0], 'server-1');
+  const corrected = row('server-1', 'entrada', '2026-01-01T09:00:00Z', ids[0]);
+  await outbox.replaceSnapshot('user-a', { entries: [corrected], latest: corrected });
+  const next = row('server-2', 'salida', '2026-01-01T09:30:00Z');
+  await outbox.replaceSnapshot('user-a', { entries: [next], latest: next });
+  let state = await (await createOutbox(storage)).read('user-a');
+  assert.deepEqual(state.snapshot, { entries: [next, corrected], latest: next });
+  assert.equal(state.confirmed[0].timestamp, original.timestamp);
+  await outbox.replaceSnapshot('user-a', { entries: [next], latest: next });
+  assert.equal((await outbox.read('user-a')).snapshot.entries.length, 2);
+  const revised = { ...corrected, timestamp: '2026-01-01T08:30:00Z' };
+  await outbox.replaceSnapshot('user-a', { entries: [revised, next], latest: next });
+  assert.deepEqual((await outbox.read('user-a')).snapshot.entries, [revised, next]);
+  const writes = storage.writes;
+  await outbox.enqueue('user-a', original);
+  assert.equal(storage.writes, writes);
+  await assert.rejects(outbox.enqueue('user-a', { ...original, timestamp: corrected.timestamp }), /request|payload/i);
+  await outbox.enqueue('user-a', event(ids[1], 'entrada', '2026-01-01T09:40:00Z'));
+  state = await outbox.read('user-a');
+  assert.equal(state.pending[0].event.request_id, ids[1]);
+  await outbox.replaceSnapshot('user-a', empty());
+  assert.deepEqual((await outbox.read('user-a')).snapshot, empty());
+});
+
 test('confirmed request IDs cannot be duplicated and confirmed overlays affect the next punch', async () => {
   const { outbox, storage } = await verifiedOutbox();
   const original = event();

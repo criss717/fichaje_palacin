@@ -40,6 +40,14 @@ function sameUuid(first, second) {
   return first !== null && second !== null && first.toLowerCase() === second.toLowerCase();
 }
 
+export function sameAttendanceRow(first, second) {
+  if (!first || !second || first.id === undefined || first.id === null || first.id !== second.id ||
+      first.entry_type !== second.entry_type) return false;
+  if (first.request_id == null && second.request_id == null) return true;
+  return typeof first.request_id === 'string' && typeof second.request_id === 'string' &&
+    sameUuid(first.request_id, second.request_id);
+}
+
 function requireId(value) {
   if ((typeof value === 'string' && value.trim()) ||
       (typeof value === 'number' && Number.isSafeInteger(value))) return value;
@@ -181,10 +189,25 @@ function represented(row, snapshot) {
       compareTime(other.timestamp, row.timestamp) === 0);
 }
 
+function hasCredibleLatest(snapshot) {
+  const latest = snapshot?.latest;
+  return Boolean(latest && snapshot.entries.some((row) =>
+    sameAttendanceRow(latest, row) && compareTime(row.timestamp, latest.timestamp) === 0) &&
+    snapshot.entries.every((row) => compareTime(row.timestamp, latest.timestamp) <= 0));
+}
+
+// The original receipt remains immutable for replay; only a verified covered
+// row can supply its effective time, including a retained correction anchor.
+export function effectiveConfirmedRow(snapshot, receipt) {
+  if (!hasCredibleLatest(snapshot)) return receipt;
+  return snapshot.entries.find((row) => sameAttendanceRow(receipt, row)) || receipt;
+}
+
 function latestConfirmed(state) {
   let latest = state.snapshot.latest;
   for (const entry of state.confirmed) {
-    if (!latest || compareTime(entry.timestamp, latest.timestamp) > 0) latest = entry;
+    const effective = effectiveConfirmedRow(state.snapshot, entry);
+    if (!latest || compareTime(effective.timestamp, latest.timestamp) > 0) latest = effective;
   }
   return latest;
 }
@@ -228,11 +251,24 @@ export function createAttendanceOutbox(storage, { scope } = {}) {
     async replaceSnapshot(userId, snapshot) {
       const captured = captureSnapshot(snapshot);
       return transact(userId, (state) => {
+        const previous = state.snapshot;
         state.snapshot = captured;
         if (captured && state.confirmed.length) {
           const newest = state.confirmed.reduce((last, entry) =>
             compareTime(entry.timestamp, last.timestamp) > 0 ? entry : last);
           state.confirmed = state.confirmed.filter((entry) => entry === newest || !represented(entry, captured));
+          // Retain at most one previously verified correction per remaining
+          // receipt. Raw incoming rows always win and establish latest alone.
+          if (hasCredibleLatest(captured)) {
+            for (const receipt of state.confirmed) {
+              if (captured.entries.some((row) => row.id === receipt.id)) continue;
+              const anchor = effectiveConfirmedRow(previous, receipt);
+              if (anchor !== receipt && compareTime(anchor.timestamp, receipt.timestamp) !== 0 &&
+                  compareTime(anchor.timestamp, captured.latest.timestamp) <= 0) {
+                captured.entries.push(anchor);
+              }
+            }
+          }
         }
         return true;
       });
